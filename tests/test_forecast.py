@@ -170,10 +170,14 @@ class ForecastHTTPTest(DemoServices, unittest.TestCase):
         self.assertEqual(week["period_to"], "2026-12-13")
         self.assertNotEqual(month, week)
         self.assertEqual(self.chat("Почему?")["forecast"], week)
-        self.assertIsNone(self.chat("Хватит ли денег до 31.02.2027?")["forecast"])
-        why = self.chat("Как ты это посчитал?")
-        self.assertIsNone(why["forecast"])
-        self.assertIn("Укажите будущую дату", why["message"])
+        for phrase in ("Хватит ли денег до 31.02.2027?", "Покажи прогноз до 31.02.2027"):
+            with self.subTest(phrase=phrase):
+                failed = self.chat(phrase)
+                self.assertIsNone(failed["forecast"])
+                self.assertIn("Укажите будущую дату", failed["message"])
+                why = self.chat("Как ты это посчитал?")
+                self.assertIsNone(why["forecast"])
+                self.assertIn("Укажите будущую дату", why["message"])
 
 
 class ForecastGeneratorTest(unittest.TestCase):

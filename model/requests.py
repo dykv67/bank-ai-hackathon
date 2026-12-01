@@ -107,6 +107,7 @@ FORECAST = re.compile(
 FORECAST_WHY = re.compile(r"(как.*посчитал|откуда.*цифр|операци\w*.*учит\w*|почему|объясн|поясн)")
 FORECAST_PERIOD = re.compile(rf"\b(?:до\s+|к\s+|через\s+|на\s+)?(?:{DAY}|завтра|послезавтра|"
                              rf"\d{{1,2}}\s+(?:{MONTH})(?:\s+\d{{4}})?|"
+                             r"(?:заданн\w*|указанн\w*)\s+дат\w*|"
                              r"кон\w*\s+месяца|следующ\w*\s+(?:месяц\w*|недел\w*)|"
                              r"(?:через|на)\s+(?:\d+\s+)?(?:дн\w*|день|недел\w*|месяц\w*))\b")
 
@@ -309,7 +310,10 @@ def parse_message(message, classifier, today=None, payment_slots=False):
         return Command(clarification="Доступны поиск, повтор платежа и прогноз остатка по счёту.")
     finance = re.search(r"\b(?:денег|деньг\w*|средств\w*|баланс\w*|остат\w*|бюджет\w*|"
                         r"счет\w*|оплат\w*|списан\w*|расход\w*|трат\w*|платеж\w*|кассов\w*)\b", text)
-    if FORECAST.search(text) and (finance or re.fullmatch(r"(?:нужен\s+)?прогноз", text)):
+    forecast_suffix = re.search(r"\bпрогноз\s+(.+)$", text)
+    forecast_only = re.fullmatch(r"(?:(?:нужен|покажи|покажите|дай|сделай)\s+)?прогноз\s*\??", text)
+    forecast_with_period = forecast_suffix and forecast_period_reply(forecast_suffix[1])
+    if FORECAST.search(text) and (finance or forecast_only or forecast_with_period):
         if Intent.REPEAT in cues or re.search(r"\bне\s+(?:надо|нужен|делай|показывай)", text):
             return Command(clarification="Уточните один запрос. Можно запросить прогноз остатка или повтор платежа.")
         return Command(Intent.FORECAST, explicit=True)
