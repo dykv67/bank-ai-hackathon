@@ -14,6 +14,7 @@ SERVER = """
 import socket
 import sys
 from pathlib import Path
+from threading import Thread
 
 import uvicorn
 
@@ -21,23 +22,31 @@ with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     Path(sys.argv[2]).write_text(str(sock.getsockname()[1]), encoding="ascii")
     config = uvicorn.Config(sys.argv[1] + ":app", access_log=False)
-    uvicorn.Server(config).run(sockets=[sock])
+    server = uvicorn.Server(config)
+
+    def request_shutdown():
+        sys.stdin.buffer.read(1)
+        server.should_exit = True
+
+    Thread(target=request_shutdown, daemon=True).start()
+    server.run(sockets=[sock])
 """
 
 
 def start_service(module, folder, env, cleanup):
     port_file = folder / (module + ".port")
     process = subprocess.Popen([sys.executable, "-B", "-c", SERVER, module, str(port_file)],
-                               env=env, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               env=env, cwd=ROOT, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def stop():
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
+        # EOF requests graceful shutdown and closes the mock's SQLite connection.
+        process.stdin.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
 
     cleanup(stop)
     deadline = time.monotonic() + 15
@@ -58,8 +67,19 @@ class DemoServices:
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(temp.cleanup)
+        cls.addClassCleanup(cleanup_temporary, temp)
         cls.folder = Path(temp.name)
         env = dict(os.environ, BANK_DEMO_DIR=temp.name, MOCK_SIGN_RESULT="accepted")
         env["MOCK_API_URL"] = start_service("mock_api", cls.folder, env, cls.addClassCleanup)
         cls.url = start_service("app", cls.folder, env, cls.addClassCleanup)
+
+
+def cleanup_temporary(folder):
+    for attempt in range(5):
+        try:
+            folder.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 32 or attempt == 4:
+                raise
+            time.sleep(.1 * (attempt + 1))

@@ -1,7 +1,7 @@
 import os
 import re
 from contextlib import asynccontextmanager, closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from storage import connect
+from calendar_utils import minsk_today
 
 DEMO_CLIENT_ID = "demo"
 DEFAULT_ACCOUNT = "DEMO-BYN-1001"
@@ -30,6 +31,15 @@ def initialize_bank(db, fixture=FIXTURE):
         with db:
             db.executescript(fixture.read_text(encoding="utf-8"))
     with db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(documents)")}
+        if "direction" not in columns:
+            db.execute("ALTER TABLE documents ADD COLUMN direction TEXT NOT NULL DEFAULT 'out' CHECK(direction IN ('in','out'))")
+        if "category" not in columns:
+            db.execute("ALTER TABLE documents ADD COLUMN category TEXT")
+        db.execute("""CREATE INDEX IF NOT EXISTS documents_account_date ON documents
+                      (payer_account, COALESCE(executed_at,document_date), id)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS documents_executed_history ON documents
+                      (payer_account, currency, status_id, executed_at, id)""")
         db.execute("""INSERT OR IGNORE INTO accounts(number,client_id,title,currency,balance_minor)
                       VALUES('DEMO-BYN-1003','demo','Малый остаток','BYN',15000)""")
 
@@ -154,7 +164,7 @@ async def documents(client_id: str, request: Request, counterpartyId: str, accou
     one(db, "SELECT id FROM clients WHERE id=?", client_id)
     sql = """SELECT d.* FROM documents d JOIN accounts a ON a.number=d.payer_account
         WHERE a.client_id=? AND counterparty_id=? AND doc_type=? AND status_id=?
-        AND (? IS NULL OR payer_account=?)"""
+        AND d.direction='out' AND (? IS NULL OR payer_account=?)"""
     params = [client_id, counterpartyId, docType, statusId, accountNumber, accountNumber]
     for clause, value in (("amount_minor=?", amountMinor), ("d.currency=?", currency),
                           ("substr(COALESCE(executed_at,document_date),1,10)>=?", dateFrom),
@@ -168,11 +178,41 @@ async def documents(client_id: str, request: Request, counterpartyId: str, accou
 
 
 @app.get(BASE + "/operations")
-async def operations(client_id: str, request: Request, accountNumber: str):
+async def operations(client_id: str, request: Request, accountNumber: str,
+                     limit: int | None = Query(None, ge=1, le=100), offset: int = Query(0, ge=0)):
     db = request.app.state.db
     account(db, client_id, accountNumber)
     return [public_doc(row) for row in db.execute("""SELECT * FROM documents WHERE payer_account=?
-        ORDER BY COALESCE(executed_at,document_date) DESC, rowid DESC""", (accountNumber,))]
+        ORDER BY COALESCE(executed_at,document_date) DESC, rowid DESC LIMIT ? OFFSET ?""",
+        (accountNumber, limit if limit is not None else -1, offset))]
+
+
+@app.get(BASE + "/account-balance")
+async def account_balance(client_id: str, request: Request, accountNumber: str):
+    db = request.app.state.db
+    result = account(db, client_id, accountNumber)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='demo_dataset'").fetchone():
+        result["as_of"] = db.execute("SELECT as_of FROM demo_dataset").fetchone()[0]
+    else:
+        result["as_of"] = minsk_today().isoformat()
+    return result
+
+
+@app.get(BASE + "/account-history")
+async def account_history(client_id: str, request: Request, accountNumber: str,
+                          dateFrom: date, dateTo: date, limit: int = Query(100, ge=1, le=100),
+                          offset: int = Query(0, ge=0)):
+    db = request.app.state.db
+    selected = account(db, client_id, accountNumber)
+    if dateFrom > dateTo or dateTo == date.max:
+        raise HTTPException(422, "Некорректный диапазон дат")
+    return [dict(row) for row in db.execute("""
+        SELECT id, payer_account, currency, direction, status_id, executed_at, amount_minor,
+               counterparty_id, supplier, category
+        FROM documents WHERE payer_account=? AND currency=? AND status_id=? AND executed_at>=? AND executed_at<?
+        ORDER BY executed_at, id LIMIT ? OFFSET ?""",
+        (accountNumber, selected["currency"], EXECUTED_STATUS, dateFrom.isoformat(),
+         (dateTo + timedelta(days=1)).isoformat(), limit, offset))]
 
 
 class Create(BaseModel):
