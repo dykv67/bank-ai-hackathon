@@ -36,6 +36,10 @@ def initialize():
         """)
         if "bank_status_id" not in {row["name"] for row in db.execute("PRAGMA table_info(events)")}:
             db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
+        session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+        for column in ("query", "last_document_id"):
+            if column not in session_columns:
+                db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
 
 
 @contextmanager
@@ -55,7 +59,7 @@ def conversation(request, response):
 
 def invalidate(db, s):
     db.execute("UPDATE drafts SET state='stale' WHERE session_id=? AND state='pending'", (s["id"],))
-    db.execute("UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL WHERE id=?", (s["id"],))
+    db.execute("UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL WHERE id=?", (s["id"],))
 
 
 def validate_context(s, context):
@@ -91,7 +95,8 @@ def save_preview(db, s, bank, snapshot):
         db.execute("""INSERT INTO drafts(version,session_id,client_id,account,snapshot,expires,state)
                       VALUES(?,?,?,?,?,?,'pending')""",
                    (version, s["id"], s["client_id"], s["account"], json.dumps(snapshot), time.time() + 600))
-        db.execute("UPDATE sessions SET version=?,explanation=? WHERE id=?", (version, explanation, s["id"]))
+        db.execute("UPDATE sessions SET version=?,explanation=?,last_document_id=? WHERE id=?",
+                   (version, explanation, snapshot["source_id"], s["id"]))
     return {"message": "Проверьте реквизиты повторного платежа.", "preview": {**snapshot, "version": version}}
 
 

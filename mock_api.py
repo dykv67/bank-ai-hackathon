@@ -1,7 +1,8 @@
 import os
 import re
 from contextlib import asynccontextmanager, closing
-from datetime import datetime
+from datetime import date, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -109,6 +110,22 @@ def normalize_name(name):
     return " ".join(words)
 
 
+def similar_name(first, second):
+    a, b = first.split(), second.split()
+    if len(a) != len(b):
+        return False
+    endings = r"(?:ому|ему|ого|его|ыми|ими|ая|ый|ий|ом|ем|ой|ам|ям|а|у|е|ы|и|ю)$"
+    for left, right in zip(a, b):
+        if left == right:
+            continue
+        stem = re.sub(endings, "", left)
+        if len(stem) >= 4 and stem == re.sub(endings, "", right):
+            continue
+        if min(len(left), len(right)) < 4 or SequenceMatcher(None, left, right).ratio() < .75:
+            return False
+    return True
+
+
 @app.get(BASE + "/counterparties")
 async def counterparties(client_id: str, request: Request, name: str = Query(min_length=1, max_length=200)):
     db = request.app.state.db
@@ -119,19 +136,34 @@ async def counterparties(client_id: str, request: Request, name: str = Query(min
     if not query:
         return []
     exact = [r for r in suppliers if query in (normalize_name(r["name"]), r["unp"])]
-    return exact or [r for r in suppliers if query in normalize_name(r["name"])]
+    if exact:
+        return exact
+    if query.isdecimal():
+        return []
+    partial = [r for r in suppliers if query in normalize_name(r["name"])]
+    return partial or [r for r in suppliers if similar_name(query, normalize_name(r["name"]))]
 
 
 @app.get(BASE + "/documents")
 async def documents(client_id: str, request: Request, counterpartyId: str, accountNumber: str | None = None,
                     docType: str = PAYMENT_TYPE, statusId: int = EXECUTED_STATUS,
-                    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
+                    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+                    amountMinor: int | None = Query(None, gt=0),
+                    currency: str | None = None, dateFrom: date | None = None, dateTo: date | None = None):
     db = request.app.state.db
     one(db, "SELECT id FROM clients WHERE id=?", client_id)
-    rows = db.execute("""SELECT d.* FROM documents d JOIN accounts a ON a.number=d.payer_account
+    sql = """SELECT d.* FROM documents d JOIN accounts a ON a.number=d.payer_account
         WHERE a.client_id=? AND counterparty_id=? AND doc_type=? AND status_id=?
-        AND (? IS NULL OR payer_account=?) ORDER BY COALESCE(executed_at,document_date) DESC, id DESC
-        LIMIT ? OFFSET ?""", (client_id, counterpartyId, docType, statusId, accountNumber, accountNumber, limit, offset))
+        AND (? IS NULL OR payer_account=?)"""
+    params = [client_id, counterpartyId, docType, statusId, accountNumber, accountNumber]
+    for clause, value in (("amount_minor=?", amountMinor), ("d.currency=?", currency),
+                          ("substr(COALESCE(executed_at,document_date),1,10)>=?", dateFrom),
+                          ("substr(COALESCE(executed_at,document_date),1,10)<=?", dateTo)):
+        if value is not None:
+            sql += " AND " + clause
+            params.append(value.isoformat() if isinstance(value, date) else value)
+    rows = db.execute(sql + " ORDER BY COALESCE(executed_at,document_date) DESC, id DESC LIMIT ? OFFSET ?",
+                      (*params, limit, offset))
     return [public_doc(row) for row in rows]
 
 

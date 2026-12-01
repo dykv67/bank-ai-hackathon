@@ -22,9 +22,10 @@ def display_document(doc):
 
 
 class BankError(Exception):
-    def __init__(self, message, lost_response=False):
+    def __init__(self, message, lost_response=False, http_code=None):
         super().__init__(message)
         self.lost_response = lost_response
+        self.http_code = http_code
 
 
 class Bank:
@@ -64,7 +65,8 @@ class Bank:
         except (URLError, OSError, TransportError, ValueError) as error:
             if isinstance(error, HTTPError):
                 code = error.code
-            raise BankError(f"HTTP {code}" if code else "нет ответа", lost_response=code is None) from error
+            raise BankError(f"HTTP {code}" if code else "нет ответа",
+                            lost_response=code is None, http_code=code) from error
         finally:
             # Keep route templates, never query strings, account numbers or payloads.
             template = route
