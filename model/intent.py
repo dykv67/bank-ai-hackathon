@@ -37,6 +37,14 @@ class Classifier:
         counts = Counter(g for row in features for g in row)
         self.weights = {g: 1 + math.log((len(features)+1)/(count+1)) for g, count in counts.items()}
         self.rows = [(label, self.vector(f)) for (label, _), f in zip(examples, features)]
+        totals = {}
+        for label, row in self.rows:
+            totals.setdefault(label, Counter()).update(row)
+        self.centroids = {}
+        for label, total in totals.items():
+            norm = math.sqrt(sum(w*w for w in total.values()))
+            self.centroids[label] = {g: w/norm for g, w in total.items()}
+        self.centroid_weight = .5
         self.threshold = .3
         self.margin = .06
 
@@ -51,6 +59,9 @@ class Classifier:
         for label, row in self.rows:
             score = sum(w*row.get(g, 0) for g, w in v.items())
             scores[label] = max(score, scores.get(label, 0))
+        for label, centre in self.centroids.items():
+            similarity = sum(w*centre.get(g, 0) for g, w in v.items())
+            scores[label] = (1-self.centroid_weight)*scores[label] + self.centroid_weight*similarity
         first, second = sorted(scores, key=scores.get, reverse=True)[:2]
         if scores[first] < self.threshold or scores[first]-scores[second] < self.margin:
             return "other"
@@ -68,15 +79,17 @@ def train():
     model = Classifier([(label, text) for split, label, text in rows if split == "train"])
     dev = [r for r in rows if r[0] == "dev"]
     best = None
-    for threshold in (.15, .20, .25, .30, .35):
-        for margin in (.02, .05, .08):
-            model.threshold, model.margin = threshold, margin
-            metrics = evaluate(model, dev)
-            score = sum(c/n for c, n in metrics.values())
-            candidate = (score, threshold, margin)
-            if best is None or candidate > best:
-                best = candidate
-    _, model.threshold, model.margin = best
+    for weight in (0, .5, 1):
+        model.centroid_weight = weight
+        for threshold in (.15, .20, .25, .30, .35):
+            for margin in (.02, .05, .08):
+                model.threshold, model.margin = threshold, margin
+                metrics = evaluate(model, dev)
+                score = sum(c/n for c, n in metrics.values())
+                candidate = (score, threshold, margin, weight)
+                if best is None or candidate > best:
+                    best = candidate
+    _, model.threshold, model.margin, model.centroid_weight = best
     return model
 
 
@@ -86,6 +99,7 @@ def load():
     data = json.loads(ARTIFACT.read_text())
     model = Classifier(data["examples"])
     model.threshold, model.margin = data["threshold"], data["margin"]
+    model.centroid_weight = data.get("centroid_weight", 0)
     return model
 
 
@@ -97,7 +111,7 @@ if __name__ == "__main__":
         model = train()
         ARTIFACT.parent.mkdir(exist_ok=True)
         ARTIFACT.write_text(json.dumps({"examples": model.examples, "threshold": model.threshold,
-                                        "margin": model.margin}, ensure_ascii=False))
+                                        "margin": model.margin, "centroid_weight": model.centroid_weight}, ensure_ascii=False))
     else:
         model = load()
     rows = dataset()
