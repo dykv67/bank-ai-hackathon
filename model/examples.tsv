@@ -36,3 +36,15 @@ test	why	justification	Поясни причину выбора операции
 test	why	trace	Какие данные объясняют этот результат
 test	other	food	Закажи пиццу на ужин
 test	other	unsure	Может быть потом что-нибудь сделаем
+train	forecast	funds-end	Хватит ли мне денег до конца месяца|Достаточно ли средств до окончания месяца
+train	forecast	remaining-week	Сколько денег останется через неделю|Что будет с остатком спустя семь дней
+train	forecast	expense-outlook	Какой у меня прогноз расходов|Оцени будущие расходы по счёту
+train	forecast	cash-runout	Когда могут закончиться деньги|Когда закончатся средства на счёте
+train	forecast	upcoming	Что мне предстоит оплатить|Какие платежи будут впереди
+train	forecast	regularity	Какие регулярные расходы у меня есть|Покажи повторяющиеся списания
+train	forecast	after-routine	Сколько останется после регулярных платежей|Сколько будет на счёте после обязательных списаний
+dev	forecast	cash-gap	Ожидается ли кассовый разрыв
+dev	forecast	funds-deadline	Достаточно ли мне средств к 12 июня
+test	forecast	month-forward	Оцени остаток по счёту на следующий месяц
+test	forecast	bills-current	Покажи предстоящие платежи по активному счёту
+test	forecast	future-spend	На что уйдут средства в ближайшие дни

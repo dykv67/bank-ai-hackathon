@@ -95,6 +95,59 @@ function showPreview(preview) {
     card.append(actions);
 }
 
+function showForecast(result, openDetails) {
+    const format = value => money(value, result.currency);
+    const status = {enough: "Достаточно по оценке", deficit: "Возможен дефицит", exact: "Остаток ровно ноль",
+        no_history: "Нет истории", insufficient_history: "Недостаточно истории",
+        no_regular: "Регулярные расходы не выявлены"};
+    const card = paymentCard("Прогноз · " + result.account_title, result.remaining_minor, result.currency, [
+        ["Счёт", result.account_number],
+        ["Расчёт на", date(result.as_of)],
+        ["Период", date(result.period_from) + " — " + date(result.period_to)],
+        ["Текущий баланс", format(result.balance_minor)],
+        ["Ожидаемые расходы", format(result.expected_minor)],
+        ["Оценка остатка", format(result.remaining_minor)],
+        ["Достаточность средств", status[result.status]],
+    ]);
+    if (result.deficit_date) {
+        card.append(element("p", "Возможный дефицит с " + date(result.deficit_date)));
+    }
+    const details = element("details");
+    details.open = openDetails;
+    details.append(element("summary", "Как рассчитан прогноз"),
+        element("p", "История запрошена за " + date(result.history_from) + " — " + date(result.history_to) + "."),
+        element("p", result.calculation));
+    if (result.first_observation) {
+        details.append(element("p", "Даты доступных операций " + date(result.first_observation) +
+            " — " + date(result.last_observation) + "."));
+    }
+    if (result.expected_minor !== null) {
+        details.append(element("p", format(result.balance_minor) + " − " +
+            format(result.expected_minor) + " = " + format(result.remaining_minor)));
+    }
+    const frequency = {weekly: "еженедельно", monthly: "ежемесячно", quarterly: "ежеквартально"};
+    for (const series of result.regular) {
+        const row = element("details");
+        row.append(element("summary", series.supplier + " · " + series.category + " · " + frequency[series.cadence]),
+            element("p", format(series.amount_minor) + " × " + series.projected_dates.length + " = " +
+                format(series.total_minor)),
+            element("p", "Исполненные операции, по которым выявлена повторяемость"));
+        const evidence = element("ul");
+        for (const observation of series.observations) {
+            evidence.append(element("li", date(observation.date) + " · " +
+                format(observation.amount_minor) + " · " + observation.document_ids.join(", ")));
+        }
+        row.append(evidence);
+        details.append(row);
+    }
+    const notes = element("ul");
+    for (const note of result.assumptions.concat(result.limitations)) notes.append(element("li", note));
+    details.append(notes);
+    card.append(details);
+    // Keep the summary visible when the explanation contains many observations.
+    return card;
+}
+
 function resetChat() {
     clearPreview();
     awaitingSupplier = false;
@@ -111,6 +164,7 @@ async function send(message, version = activeVersion) {
     input.value = "";
     addMessage(message, "user");
     const pending = addMessage(version && ["да", "подтвердить в симуляции"].includes(message.toLowerCase()) ? "Выполняю подтверждённую операцию…" : "Обрабатываю запрос…", "assistant");
+    let forecastCard;
     try {
         const reply = await api("/api/chat", {message, context, version, awaiting_supplier: awaitingSupplier});
         if (reply.state || reply.version !== activeVersion) clearPreview();
@@ -126,6 +180,7 @@ async function send(message, version = activeVersion) {
             ]);
         }
         if (reply.preview) showPreview(reply.preview);
+        if (reply.forecast) forecastCard = showForecast(reply.forecast, reply.forecast_details);
         if (reply.message.includes("Использовать выбранный счёт")) {
             addAccountChoice();
         }
@@ -137,7 +192,12 @@ async function send(message, version = activeVersion) {
     } finally {
         busy = false;
         updateControls();
-        conversation.scrollTop = conversation.scrollHeight;
+        if (forecastCard) {
+            conversation.scrollTop += forecastCard.getBoundingClientRect().top -
+                conversation.getBoundingClientRect().top;
+        } else {
+            conversation.scrollTop = conversation.scrollHeight;
+        }
         if (!$("#assistant").hidden && awaitingSupplier) input.focus();
         else input.blur();
     }
@@ -188,16 +248,17 @@ async function changeSelection(selection) {
     }
 }
 
-async function loadOperations() {
+async function loadOperations(offset = 0) {
     if (!context) return;
     const generation = ++historyGeneration;
     const history = $("#history");
     replaceChildren(history, element("p", "Загружаю операции…"));
     try {
-        const docs = await api("/api/operations?" + new URLSearchParams(context));
+        const limit = 50;
+        const docs = await api("/api/operations?" + new URLSearchParams({...context, limit, offset}));
         if (generation !== historyGeneration) return;
         replaceChildren(history);
-        if (!docs.length) {
+        if (!docs.length && offset === 0) {
             history.append(element("p", "На этом счёте пока нет операций."));
             return;
         }
@@ -210,17 +271,23 @@ async function loadOperations() {
             row.insertCell().textContent = date(d.executed_at || d.document_date);
             row.insertCell().append(element("strong", d.supplier || "Черновик документа"),
                 element("small", d.purpose), element("small", d.id));
-            row.insertCell().textContent = money(d.amount_minor, d.currency);
+            row.insertCell().textContent = (d.direction === "in" ? "+ " : "") + money(d.amount_minor, d.currency);
             const statusCell = row.insertCell();
             statusCell.append(element("span", d.status, d.status_id === 17041 ? "status executed" : "status"));
             if (d.note) statusCell.append(element("small", d.note));
         }
         history.append(table);
+        for (const [label, target] of [["Предыдущие операции", offset - limit], ["Следующие операции", offset + limit]]) {
+            if (target < 0 || (target > offset && docs.length < limit)) continue;
+            const button = element("button", label, "secondary");
+            button.onclick = () => loadOperations(target);
+            history.append(button);
+        }
     } catch (error) {
         if (generation === historyGeneration) {
             history.textContent = error.message + " ";
             const retry = element("button", "Повторить чтение", "secondary");
-            retry.onclick = loadOperations;
+            retry.onclick = () => loadOperations(offset);
             history.append(retry);
         }
     }

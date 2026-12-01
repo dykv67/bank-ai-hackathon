@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import date
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -12,7 +13,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from model.intent import load
-from model.requests import Intent, PaymentQuery, parse_message
+from model.requests import (FORECAST_WHY, Intent, PaymentQuery, forecast_horizon,
+                            forecast_period_reply, normalize, parse_message)
+from forecast import MAX_HORIZON, analyze, history
 from bank_client import Bank, BankError, display_document
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
 from workflow import (conversation, decide, initialize, invalidate, make_snapshot,
@@ -72,6 +75,8 @@ class ChatReply(BaseModel):
     awaiting_supplier: bool = False
     payment: Payment | None = None
     preview: dict | None = None
+    forecast: dict | None = None
+    forecast_details: bool = False
     version: str | None = None
     state: str | None = None
     document_id: str | None = None
@@ -126,10 +131,13 @@ def select_context(selection: Selection, request: Request, response: Response):
 
 
 @app.get("/api/operations")
-def operations(request: Request, response: Response, client_id: str, account: str):
+def operations(request: Request, response: Response, client_id: str, account: str,
+               limit: Annotated[int | None, Field(ge=1, le=100)] = None,
+               offset: Annotated[int, Field(ge=0)] = 0):
     with conversation(request, response) as (db, s):
         validate_context(s, Context(client_id=client_id, account=account))
-        docs = Bank(db, client_id, uuid4().hex).get("/operations", accountNumber=account)
+        params = {"limit": limit, "offset": offset} if limit is not None else {}
+        docs = Bank(db, client_id, uuid4().hex).get("/operations", accountNumber=account, **params)
         return [display_document(d) for d in docs]
 
 
@@ -143,6 +151,7 @@ def lookup(bank, query, number, repeat, approved_source=None):
             return {"message": "Исходная операция больше не доступна. Укажите поставщика для нового поиска.",
                     "awaiting_supplier": True}
         if (document["doc_type"] != PAYMENT_TYPE or document["status_id"] != EXECUTED_STATUS
+                or document.get("direction", "out") != "out"
                 or (not repeat and document["payer_account"] != number) or not query.matches(document)):
             return {"message": "Исходная операция не соответствует запросу. Укажите поставщика для нового поиска.",
                     "awaiting_supplier": True}
@@ -214,6 +223,49 @@ def resolve_query(db, s, bank, intent, query, approved_source=None):
     return reply
 
 
+FORECAST_MESSAGES = {
+    "enough": "По оценке денег хватит на выявленные регулярные расходы.",
+    "deficit": "По оценке денег может не хватить на выявленные регулярные расходы.",
+    "exact": "По оценке после выявленных регулярных расходов остаток составит ровно ноль.",
+    "no_history": "У выбранного счёта нет исполненных операций с датой исполнения за период истории.",
+    "insufficient_history": "История выбранного счёта слишком короткая для численного прогноза.",
+    "no_regular": "По этой истории регулярные расходы не выявлены.",
+}
+
+
+def resolve_forecast(db, s, bank, message):
+    with db:
+        invalidate(db, s)
+    result = None
+    outcome = "error"
+    try:
+        account = bank.get("/account-balance", accountNumber=s["account"])
+        if account["client_id"] != s["client_id"] or account["number"] != s["account"]:
+            raise BankError("Банк вернул баланс другого счёта.")
+        as_of = date.fromisoformat(account["as_of"])
+        try:
+            end = forecast_horizon(message, as_of)
+            if not 1 <= (end - as_of).days <= MAX_HORIZON:
+                raise ValueError("outside supported period")
+        except (ValueError, OverflowError):
+            answer = f"Укажите будущую дату после {as_of:%d.%m.%Y} в пределах года. Например, «через неделю»."
+            outcome = "period_required"
+        else:
+            start, rows = history(bank, account)
+            result = analyze(rows, account, start, end)
+            outcome = result["status"]
+            answer = FORECAST_MESSAGES[outcome]
+    except (BankError, KeyError, TypeError, ValueError):
+        answer = "Не удалось получить баланс или историю выбранного счёта. Повторите запрос позже."
+    saved = json.dumps(result) if result is not None else s["forecast_result"]
+    with db:
+        db.execute("UPDATE sessions SET intent=?,forecast_result=?,explanation=? WHERE id=?",
+                   (Intent.FORECAST, saved, answer, s["id"]))
+        db.execute("INSERT INTO events(run_id,event,outcome) VALUES(?,?,?)",
+                   (bank.run_id, "forecast", outcome))
+    return {"message": answer, "forecast": result}
+
+
 @app.post("/api/chat", response_model=ChatReply)
 def chat(body: ChatRequest, request: Request, response: Response):
     with conversation(request, response) as (db, s):
@@ -223,6 +275,13 @@ def chat(body: ChatRequest, request: Request, response: Response):
         intent, query = command.intent, command.query
         previous = s["intent"] or ""
         supplier_pending = previous in (Intent.SEARCH, Intent.REPEAT)
+        if previous == Intent.FORECAST and FORECAST_WHY.search(normalize(body.message)):
+            if s["forecast_result"]:
+                return {"message": "Детали показанного расчёта по данным mock API.",
+                        "forecast": json.loads(s["forecast_result"]), "forecast_details": True}
+            return {"message": s["explanation"] or "Сначала запросите прогноз с периодом."}
+        if intent == Intent.FORECAST or (previous == Intent.FORECAST and forecast_period_reply(body.message)):
+            return resolve_forecast(db, s, bank, body.message)
         # A low-confidence classifier result during a supplier clarification is a slot reply.
         if (supplier_pending or body.awaiting_supplier) and not command.explicit:
             intent = Intent.OTHER

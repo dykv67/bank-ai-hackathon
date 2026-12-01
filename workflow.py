@@ -37,7 +37,7 @@ def initialize():
         if "bank_status_id" not in {row["name"] for row in db.execute("PRAGMA table_info(events)")}:
             db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
         session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-        for column in ("query", "last_document_id"):
+        for column in ("query", "last_document_id", "forecast_result"):
             if column not in session_columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
 
@@ -59,7 +59,8 @@ def conversation(request, response):
 
 def invalidate(db, s):
     db.execute("UPDATE drafts SET state='stale' WHERE session_id=? AND state='pending'", (s["id"],))
-    db.execute("UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL WHERE id=?", (s["id"],))
+    db.execute("""UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL,forecast_result=NULL
+                  WHERE id=?""", (s["id"],))
 
 
 def validate_context(s, context):
@@ -71,6 +72,7 @@ def make_snapshot(document, supplier, profile, account_number, source_account=No
     payer = next((a for a in profile["accounts"] if a["number"] == account_number), None)
     if (not payer or payer["client_id"] != profile["id"] or supplier["client_id"] != profile["id"]
             or document["status_id"] != EXECUTED_STATUS or document["doc_type"] != PAYMENT_TYPE
+            or document.get("direction", "out") != "out"
             or document["payer_account"] != (source_account or account_number)
             or document["payer_account"] not in {a["number"] for a in profile["accounts"]}
             or not document["currency"] or document["currency"] != payer["currency"]

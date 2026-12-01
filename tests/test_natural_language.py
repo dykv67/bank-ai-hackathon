@@ -116,7 +116,7 @@ class NaturalLanguageChatTest(DemoServices, unittest.TestCase):
         self.assertEqual(self.writes(), self.before)
 
     def test_unsupported_request_and_edits_do_not_create_payments(self):
-        self.assertIn("Доступны поиск", self.chat("Сделай прогноз остатка")["message"])
+        self.assertIn("Доступны поиск", self.chat("Сделай прогноз курса валют")["message"])
         draft = self.chat("Продублируй предыдущую оплату Север Снаб")["preview"]
         edited = self.chat("Измени сумму на 100 рублей")
         self.assertIn("по его реквизитам", edited["message"])

@@ -1,5 +1,6 @@
 """Supervised character n-gram nearest-neighbour model, trained entirely on team examples."""
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -8,13 +9,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent
 ARTIFACT = ROOT / "local" / "intent.json"
+DATASET = ROOT / "examples.tsv"
+
+
+def dataset_hash():
+    return hashlib.sha256(DATASET.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
 
 
 def dataset():
     rows = []
     families = {}
     seen = set()
-    for line in (ROOT / "examples.tsv").read_text(encoding="utf-8").splitlines():
+    for line in DATASET.read_text(encoding="utf-8").splitlines():
         split, label, family, variants = line.split("\t")
         assert families.setdefault(family, split) == split
         for phrase in variants.split("|"):
@@ -101,6 +107,8 @@ def load():
     except (UnicodeDecodeError, json.JSONDecodeError):
         # A local cache made by an older Windows build can be regenerated from TSV.
         return train()
+    if data.get("dataset_hash") != dataset_hash():
+        return train()
     model = Classifier(data["examples"])
     model.threshold, model.margin = data["threshold"], data["margin"]
     model.centroid_weight = data.get("centroid_weight", 0)
@@ -115,7 +123,8 @@ if __name__ == "__main__":
         model = train()
         ARTIFACT.parent.mkdir(exist_ok=True)
         ARTIFACT.write_text(json.dumps({"examples": model.examples, "threshold": model.threshold,
-                                        "margin": model.margin, "centroid_weight": model.centroid_weight}, ensure_ascii=False),
+                                        "margin": model.margin, "centroid_weight": model.centroid_weight,
+                                        "dataset_hash": dataset_hash()}, ensure_ascii=False),
                             encoding="utf-8")
     else:
         model = load()

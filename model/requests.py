@@ -8,6 +8,8 @@ from difflib import SequenceMatcher
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
+from calendar_utils import shift_month
+
 
 class Intent(StrEnum):
     SEARCH = "search"
@@ -16,6 +18,7 @@ class Intent(StrEnum):
     CONFIRM = "confirm"
     CANCEL = "cancel"
     ACCOUNT = "account"
+    FORECAST = "forecast"
     OTHER = "other"
 
 
@@ -60,7 +63,7 @@ PAYMENT = re.compile(r"(плат[её][жш]|оплат|заплат|перев�
 RECENT = re.compile(r"(последн|предыдущ|прежн|недавн|прошл|крайн|свеж|ласт$)")
 COUNTERPARTY = re.compile(r"(поставщик|контрагент|получател|компани|организаци)")
 EDIT = re.compile(r"(поменя|измени|изменить|замени|исправ|отредакт|установи)")
-UNSUPPORTED = re.compile(r"(прогноз|кредит|ипотек|депозит|инвестици|парол|погод|пицц|реклам)")
+UNSUPPORTED = re.compile(r"(кредит|ипотек|депозит|инвестици|парол|погод|пицц|реклам)")
 KNOWN_ACTIONS = {"найди", "поищи", "покажи", "покажите", "посмотри", "повтори", "скопируй", "дублируй"}
 FILLERS = frozenset("""а бы в во для из и мне мы наш нашу наши нашему нашим от по пожалуйста про
     прошу хочу можно надо нужно интересует давай дай смогли сможешь какой какую какая как когда где
@@ -81,10 +84,57 @@ MONTHS = ("январ", "феврал", "март", "апрел", "ма", "ию�
           "октябр", "ноябр", "декабр")
 MONTH = "(?:" + "|".join(f"{base}[а-я]*" if base != "ма" else "май|мая|мае" for base in MONTHS) + ")"
 DAY = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})"
+FORECAST = re.compile(
+    r"\b(?:прогноз\w*|хватит\s+ли|(?:не\s+)?хват\w+\s+(?:денег|средств)|"
+    r"остан(?:ется|утся)|законч(?:атся|ится)\s+(?:деньги|средства)|"
+    r"регулярн\w*\s+(?:расход\w*|списан\w*|платеж\w*)|предстоит\s+оплатить|"
+    r"что\s+(?:мне\s+)?(?:надо|нужно)\s+будет\s+оплатить|кассов\w*\s+разрыв)\b"
+)
+FORECAST_WHY = re.compile(r"(как.*посчитал|откуда.*цифр|операци\w*.*учит\w*|почему|объясн|поясн)")
+FORECAST_PERIOD = re.compile(rf"\b(?:до\s+|к\s+|через\s+|на\s+)?(?:{DAY}|завтра|послезавтра|"
+                             rf"\d{{1,2}}\s+(?:{MONTH})(?:\s+\d{{4}})?|"
+                             r"кон\w*\s+месяца|следующ\w*\s+(?:месяц\w*|недел\w*)|"
+                             r"(?:через|на)\s+(?:\d+\s+)?(?:дн\w*|день|недел\w*|месяц\w*))\b")
 
 
 def normalize(text):
     return text.casefold().replace("ё", "е")
+
+
+def forecast_period_reply(message):
+    text = normalize(message).strip(" .?!")
+    text = re.sub(r"^(?:а\s+)?(?:если\s+(?:посмотреть|посчитать|взять)\s+)?", "", text)
+    return bool(FORECAST_PERIOD.fullmatch(text))
+
+
+def forecast_horizon(message, today):
+    text = normalize(message)
+    if match := re.search(rf"\b({DAY})\b", text):
+        return date_value(match[1])
+    if match := re.search(rf"\b(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b", text):
+        return date(int(match[3] or today.year), month_number(match[2]), int(match[1]))
+    if "послезавтра" in text:
+        return today + timedelta(days=2)
+    if "завтра" in text:
+        return today + timedelta(days=1)
+    if "ближайшие дни" in text:
+        return today + timedelta(days=7)
+    if re.search(r"следующ\w*\s+месяц", text):
+        return shift_month(today.replace(day=1), 2) - timedelta(days=1)
+    if re.search(r"следующ\w*\s+недел", text):
+        return today + timedelta(days=13-today.weekday())
+    if match := re.search(r"\b(?:через|на)\s+(?:(\d+)\s+)?(д(?:ень|ня|ней)|недел\w*|месяц\w*)\b", text):
+        n = int(match[1] or "1")
+        if n > 366:
+            raise ValueError("period too long")
+        if match[2].startswith("месяц"):
+            return shift_month(today, n)
+        return today + timedelta(days=n * (7 if match[2].startswith("недел") else 1))
+    if re.search(r"\bдо\s+кон\w*\s+месяца\b", text):
+        return shift_month(today.replace(day=1), 1) - timedelta(days=1)
+    if re.search(r"\b(?:дат\w*|заданн\w*|указанн\w*|период\w*|до|через|сегодня|вчера)\b", text):
+        raise ValueError("missing or unsupported horizon")
+    return shift_month(today.replace(day=1), 1) - timedelta(days=1)
 
 
 def lexical_cue(word):
@@ -164,12 +214,19 @@ def parse_message(message, classifier, today=None):
 
     # A correction such as «не повторяй, а покажи…» supersedes the first clause.
     corrected = re.split(r"[,;]\s*(?:а\s+|лучше\s+|вместо\s+этого\s+)", text, maxsplit=1)
-    if len(corrected) == 2 and any(lexical_cue(w) for w in WORD.findall(corrected[1])[:3]):
+    if len(corrected) == 2 and (FORECAST.search(corrected[1]) or
+                               any(lexical_cue(w) for w in WORD.findall(corrected[1])[:3])):
         text = corrected[1]
     words = WORD.findall(QUOTED.sub(" ", text))
     cues = {cue for word in words if (cue := lexical_cue(word))}
     if not cues and re.match(r"^(?:почему\b|объясн\w*\b|поясн\w*\b|обосну\w*\b|откуда\b)", text):
         return Command(Intent.WHY, explicit=True)
+    if re.search(r"\b(?:курс\w*\s+валют|погод\w*|цен\w+\s+акци\w*)\b", text):
+        return Command(clarification="Доступны поиск, повтор платежа и прогноз остатка по счёту.")
+    if FORECAST.search(text):
+        if Intent.REPEAT in cues or re.search(r"\bне\s+(?:надо|нужен|делай|показывай)", text):
+            return Command(clarification="Уточните один запрос. Можно запросить прогноз остатка или повтор платежа.")
+        return Command(Intent.FORECAST, explicit=True)
     references = bool(re.search(r"\b(?:этот|эту|его|ее|тот же|ту же|найденн\w*|показанн\w*)\b", text))
     if (any(EDIT.match(w) for w in words)
             or re.search(r"\b(?:нов\w+\s+(?:платеж|перевод)|с\s+другой\s+суммой|на\s+другую\s+сумму)\b", text)):
