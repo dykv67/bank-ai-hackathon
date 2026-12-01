@@ -22,7 +22,7 @@ def dataset_hash():
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def dataset():
+def dataset(include_test=True):
     rows = []
     seen = set()
     families = {}
@@ -31,7 +31,7 @@ def dataset():
         assert families.setdefault(family, split) == split
         if split != "test":
             rows.extend((split, label, phrase) for phrase in variants.split("|"))
-    for split in ("train", "dev", "test"):
+    for split in ("train", "dev", "test") if include_test else ("train", "dev"):
         rows.extend((split, label, phrase) for label, phrase in corpus(split))
     for _, _, text in rows:
         key = " ".join(text.casefold().replace("ё", "е").split()).rstrip(".?!")
@@ -90,7 +90,7 @@ def fit(examples, epochs):
 
 
 def train():
-    rows = dataset()
+    rows = dataset(include_test=False)
     training = [(label, text) for split, label, text in rows if split == "train"]
     validation = [(label, text) for split, label, text in rows if split == "dev"]
     best = None

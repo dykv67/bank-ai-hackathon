@@ -64,6 +64,7 @@ def baseline(revision):
         module.__file__ = str(root / "intent.py")
         exec(compile(code, module.__file__, "exec"), module.__dict__)
         model = module.train()
+        rows = module.dataset()
 
     def classify(text):
         vector = model.vector(module.grams(text))
@@ -77,7 +78,10 @@ def baseline(revision):
         high, low = sorted(scores.values(), reverse=True)[:2]
         return model.predict(text), high < model.threshold or high-low < model.margin
 
-    return classify
+    sizes = {split: dict(Counter(label for part, label, _ in rows if part == split))
+             for split in ("train", "dev")}
+    sizes["test"] = dict(Counter(label for label, _ in corpus("test")))
+    return classify, sizes
 
 
 def main():
@@ -85,8 +89,7 @@ def main():
     parser.add_argument("--baseline", help="Git revision of the stage 3.1 model")
     args = parser.parse_args()
     if args.baseline:
-        classify = baseline(args.baseline)
-        sizes = None
+        classify, sizes = baseline(args.baseline)
     else:
         from model.intent import dataset, load
         model = load()
