@@ -1,32 +1,55 @@
-import json
-import os
 import re
+from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.error import URLError
-from urllib.parse import urlencode
-from urllib.request import urlopen
+from uuid import uuid4
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from mock_api import DEMO_CLIENT_ID, EXECUTED_STATUS, PAYMENT_TYPE
+from bank_client import Bank, BankError
+from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
+from workflow import (conversation, decide, initialize, invalidate, make_snapshot,
+                      save_preview, validate_context)
 
 STATIC = Path(__file__).with_name("static")
-MOCK_API_URL = os.environ.get("MOCK_API_URL", "http://127.0.0.1:8011").rstrip("/")
-MOCK_CLIENT_PATH = f"/api/v1/clients/{DEMO_CLIENT_ID}"
 ASK_SUPPLIER = "Как называется поставщик? Можно указать название или УНП."
 
-app = FastAPI(title="Бизнес-ассистент")
+
+@asynccontextmanager
+async def lifespan(app):
+    initialize()
+    yield
+
+
+app = FastAPI(title="Демо бизнес-банка", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+@app.exception_handler(BankError)
+async def unavailable(request, error):
+    return JSONResponse({"detail": "Банковский mock API временно недоступен."}, status_code=503)
+
+
+class Context(BaseModel):
+    client_id: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
+    account: str
+
+
+class Selection(BaseModel):
+    client_id: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
+    account: str | None = None
+
+
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     awaiting_supplier: bool = False
+    context: Context | None = None
+    version: str | None = None
 
 
 class Payment(BaseModel):
@@ -44,27 +67,33 @@ class ChatReply(BaseModel):
     message: str
     awaiting_supplier: bool = False
     payment: Payment | None = None
+    preview: dict | None = None
+    version: str | None = None
+    state: str | None = None
+    document_id: str | None = None
 
 
 class Intent(StrEnum):
-    SEARCH_PAYMENT = "search_payment"
-    SUPPLIER_NAME = "supplier_name"
-    UNKNOWN = "unknown"
+    SEARCH = "search"
+    REPEAT = "repeat"
+    WHY = "why"
+    CONFIRM = "confirm"
+    CANCEL = "cancel"
+    OTHER = "other"
 
 
-def mock_get(route: str, **params):
-    url = f"{MOCK_API_URL}{MOCK_CLIENT_PATH}/{route}?{urlencode(params)}"
-    with urlopen(url, timeout=3) as response:
-        return json.load(response)
-
-
-def parse_intent(request: ChatRequest) -> Intent:
-    words = set(re.findall(r"[^\W_]+", request.message.casefold().replace("ё", "е")))
+def parse_intent(message):
+    text = message.casefold().replace("ё", "е").strip(" .!?")
+    choices = {"почему": Intent.WHY, "да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM,
+               "подтверждаю": Intent.CONFIRM, "нет": Intent.CANCEL, "отмена": Intent.CANCEL}
+    if text in choices:
+        return choices[text]
+    words = set(re.findall(r"[^\W_]+", text))
     if words & {"последний", "последнюю", "последняя"} and words & {
         "платеж", "оплату", "оплата", "перевод", "операцию",
     }:
-        return Intent.SEARCH_PAYMENT
-    return Intent.SUPPLIER_NAME if request.awaiting_supplier else Intent.UNKNOWN
+        return Intent.REPEAT if words & {"повтори", "повторить", "повтор"} else Intent.SEARCH
+    return Intent.OTHER
 
 
 @app.get("/", include_in_schema=False)
@@ -72,59 +101,100 @@ def home():
     return FileResponse(STATIC / "index.html")
 
 
-@app.post("/api/chat")
-def chat(request: ChatRequest) -> ChatReply:
-    intent = parse_intent(request)
-    if intent is Intent.SEARCH_PAYMENT:
-        return ChatReply(message=ASK_SUPPLIER, awaiting_supplier=True)
-    if intent is Intent.UNKNOWN:
-        return ChatReply(message="Для поиска напишите «Найди последний платёж поставщику».")
+@app.get("/api/workspace")
+def workspace(request: Request, response: Response):
+    with conversation(request, response) as (db, s):
+        bank = Bank(db, s["client_id"], uuid4().hex)
+        return {"clients": bank.call("GET", "", catalogue=True), "profile": bank.get(),
+                "context": {"client_id": s["client_id"], "account": s["account"]}}
 
-    try:
-        matches = mock_get("counterparties", name=request.message)
-        if not matches:
-            return ChatReply(
-                message="Поставщик не найден. Проверьте название или укажите УНП.",
-                awaiting_supplier=True,
-            )
-        if len(matches) > 1:
-            options = "\n".join(f'{row["name"]} (УНП {row["unp"]})' for row in matches)
-            return ChatReply(
-                message=f"Есть несколько совпадений. Укажите полное название или УНП.\n{options}",
-                awaiting_supplier=True,
-            )
 
-        supplier = matches[0]
-        documents = mock_get(
-            "documents",
-            counterpartyId=supplier["id"],
-            docType=PAYMENT_TYPE,
-            statusId=EXECUTED_STATUS,
-            limit=1,
-        )
-    except (URLError, TimeoutError, ValueError):
-        return ChatReply(
-            message="История платежей временно недоступна. Попробуйте отправить название ещё раз.",
-            awaiting_supplier=True,
-        )
+@app.post("/api/context")
+def select_context(selection: Selection, request: Request, response: Response):
+    with conversation(request, response) as (db, s):
+        profile = Bank(db, selection.client_id, uuid4().hex).get()
+        accounts = [a["number"] for a in profile["accounts"]]
+        number = selection.account if selection.account is not None else accounts[0]
+        if number not in accounts:
+            raise HTTPException(422, "Счёт не принадлежит выбранному профилю.")
+        if (s["client_id"], s["account"]) != (selection.client_id, number):
+            with db:
+                invalidate(db, s)
+                db.execute("UPDATE sessions SET client_id=?, account=? WHERE id=?", (selection.client_id, number, s["id"]))
+        return {"profile": profile, "context": {"client_id": selection.client_id, "account": number}}
+
+
+@app.get("/api/operations")
+def operations(request: Request, response: Response, client_id: str, account: str):
+    with conversation(request, response) as (db, s):
+        validate_context(s, Context(client_id=client_id, account=account))
+        return Bank(db, client_id, uuid4().hex).get("/operations", accountNumber=account)
+
+
+def lookup(bank, name, number, repeat):
+    matches = bank.get("/counterparties", name=name)
+    if not matches:
+        return {"message": "Поставщик не найден. Проверьте название или укажите УНП.", "awaiting_supplier": True}
+    if len(matches) > 1:
+        options = "\n".join(f'{row["name"]} (УНП {row["unp"]})' for row in matches)
+        return {"message": f"Есть несколько совпадений. Укажите полное название или УНП.\n{options}",
+                "awaiting_supplier": True}
+    supplier = matches[0]
+    documents = bank.get("/documents", counterpartyId=supplier["id"], accountNumber=number,
+                         docType=PAYMENT_TYPE, statusId=EXECUTED_STATUS, limit=1)
     if not documents:
-        return ChatReply(
-            message=f'В демо-истории для {supplier["name"]} нет исполненных платежей. Можно указать другого поставщика.',
-            awaiting_supplier=True,
-        )
-
+        return {"message": f'В демо-истории этого счёта для {supplier["name"]} нет исполненных платежей. Можно указать другого поставщика.',
+                "awaiting_supplier": True}
     document = documents[0]
+    if repeat:
+        snapshot = make_snapshot(document, supplier, bank.get(), number)
+        return {"snapshot": snapshot}
+
     executed_at = document["executed_at"]
-    return ChatReply(
-        message="Нашёл последний исполненный платёж.",
-        payment=Payment(
-            supplier=supplier["name"],
-            date=(executed_at or document["document_date"])[:10],
-            date_kind="execution" if executed_at else "document",
-            amount_minor=document["amount_minor"],
-            currency=document["currency"],
-            purpose=document["purpose"],
-            document_id=document["id"],
-            source=f'Локальный mock API · {document["doc_type"]}',
-        ),
-    )
+    return {"message": "Нашёл последний исполненный платёж.", "payment": Payment(
+        supplier=supplier["name"], date=(executed_at or document["document_date"])[:10],
+        date_kind="execution" if executed_at else "document", amount_minor=document["amount_minor"],
+        currency=document["currency"], purpose=document["purpose"], document_id=document["id"],
+        source=f'Локальный mock API · {document["doc_type"]}')}
+
+
+@app.post("/api/chat", response_model=ChatReply)
+def chat(body: ChatRequest, request: Request, response: Response):
+    with conversation(request, response) as (db, s):
+        validate_context(s, body.context)
+        bank = Bank(db, s["client_id"], uuid4().hex)
+        intent = parse_intent(body.message)
+        if intent == Intent.WHY:
+            return {"message": s["explanation"] or "Пока нет результата для объяснения.",
+                    "version": s["version"], "awaiting_supplier": bool(s["intent"])}
+        if intent in (Intent.CONFIRM, Intent.CANCEL):
+            return decide(db, s, bank, body.version, intent == Intent.CONFIRM)
+        if intent in (Intent.REPEAT, Intent.SEARCH):
+            with db:
+                invalidate(db, s)
+                db.execute("UPDATE sessions SET intent=?,explanation=? WHERE id=?",
+                           (intent, "Название или УНП нужны для поиска поставщика в справочнике.", s["id"]))
+            return {"message": ASK_SUPPLIER, "awaiting_supplier": True}
+
+        # Stage-one callers can carry the clarification flag without cookies for read-only search.
+        if not s["intent"] and not (body.awaiting_supplier and not s["version"]):
+            with db:
+                invalidate(db, s)
+            return {"message": "Можно найти или повторить последний платёж поставщику. Для повтора запросите превью заново."}
+        try:
+            reply = lookup(bank, body.message, s["account"], s["intent"] == Intent.REPEAT)
+        except BankError:
+            reply = {"message": "История платежей временно недоступна. Попробуйте отправить название ещё раз.",
+                     "awaiting_supplier": True}
+        except ValueError as error:
+            reply = {"message": str(error)}
+        if "snapshot" in reply:
+            return save_preview(db, s, bank, reply["snapshot"])
+        explanation = reply["message"]
+        if "payment" in reply:
+            p = reply["payment"]
+            explanation = f'Источник — {p.source} · {p.document_id}. Это последний исполненный платёж выбранного счёта.'
+        with db:
+            db.execute("UPDATE sessions SET intent=?,explanation=? WHERE id=?",
+                       (s["intent"] if reply.get("awaiting_supplier") else None, explanation, s["id"]))
+        return reply

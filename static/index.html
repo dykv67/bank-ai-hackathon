@@ -3,33 +3,59 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Поиск платежей · Бизнес-ассистент</title>
+    <title>Бизнес-банк · Демо</title>
     <link rel="stylesheet" href="/static/styles.css">
     <script defer src="/static/chat.js"></script>
 </head>
 <body>
-    <header class="topbar">
-        <div class="topbar-content">
-            <span class="brand">Бизнес-ассистент</span>
-            <span class="badge">Симуляция</span>
+<header class="topbar"><div class="topbar-content">
+    <span class="brand"><b aria-hidden="true">Б</b> Бизнес-банк</span>
+    <span class="badge">Демо · Симуляция</span>
+</div></header>
+<nav aria-label="Разделы банка"><div class="tabs">
+    <a href="#home">Главная</a><a href="#operations">Операции</a><a href="#assistant">Помощник</a>
+</div></nav>
+<main>
+    <p id="notice" role="alert" hidden></p>
+    <section id="home">
+        <h1>Главная</h1>
+        <div class="dashboard">
+            <section class="balance-card" aria-label="Баланс выбранного счёта">
+                <p>Баланс счёта</p><strong id="balance">Загрузка…</strong>
+                <span id="account-caption"></span>
+                <a class="light-link" href="#operations">История операций</a>
+            </section>
+            <section class="profile-card">
+                <h2>Рабочий профиль</h2>
+                <label for="profile">Предприниматель</label><select id="profile" disabled></select>
+                <label for="account">Счёт</label><select id="account" disabled></select>
+            </section>
         </div>
-    </header>
-
-    <main>
-        <h1>Платежи поставщикам</h1>
-        <section class="chat" aria-label="Чат поиска платежей">
-            <div class="conversation" role="log" aria-label="История сообщений">
-                <p class="message assistant">Помогу найти последний исполненный платёж поставщику.</p>
-            </div>
+        <section class="assistant-entry"><div><h2>Помощник</h2>
+            <p>Поиск и повтор платежей по выбранному счёту.</p></div>
+            <a class="primary-link" href="#assistant">Открыть помощника</a>
+        </section>
+    </section>
+    <section id="operations" hidden>
+        <h1>Операции</h1><p class="context"></p>
+        <div id="history" aria-live="polite"></div>
+    </section>
+    <section id="assistant" hidden>
+        <h1>Помощник</h1><p class="context"></p>
+        <section class="chat" aria-label="Чат помощника">
+            <div class="conversation" role="log" aria-label="История сообщений"></div>
             <div class="composer">
-                <button class="example" type="button">Найди последний платёж поставщику</button>
+                <div class="suggestions">
+                    <button class="example" type="button">Найди последний платёж поставщику</button>
+                    <button class="example" type="button">Повтори последний платёж поставщику</button>
+                </div>
                 <form>
                     <label class="sr-only" for="message">Сообщение</label>
-                    <input id="message" name="message" maxlength="200" placeholder="Напишите сообщение" autocomplete="off" required>
+                    <input id="message" maxlength="200" placeholder="Напишите сообщение" autocomplete="off" required>
                     <button class="send" type="submit">Отправить</button>
                 </form>
             </div>
         </section>
-    </main>
-</body>
-</html>
+    </section>
+</main>
+</body></html>
