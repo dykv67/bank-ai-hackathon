@@ -20,17 +20,24 @@ STATUS = {10: "Черновик", 20: "Заполнен", 31: "Ожидает в
           17020: "Принят банком", 17041: "Исполнен"}
 SIGN_RESULTS = {"accepted": 17020, "second_signature": 31, "rejected": 32}
 SERVICE_TOKEN = os.environ.get("MOCK_SERVICE_TOKEN", "local-demo-service")
+FIXTURE = Path(__file__).with_name("mock_data.sql")
+
+
+def initialize_bank(db, fixture=FIXTURE):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='clients'").fetchone():
+        # The fixture encloses schema and seed rows in a single transaction.
+        with db:
+            db.executescript(fixture.read_text(encoding="utf-8"))
+    with db:
+        db.execute("""INSERT OR IGNORE INTO accounts(number,client_id,title,currency,balance_minor)
+                      VALUES('DEMO-BYN-1003','demo','Малый остаток','BYN',15000)""")
 
 
 @asynccontextmanager
 async def lifespan(app):
     app.state.sign_status = SIGN_RESULTS[os.environ.get("MOCK_SIGN_RESULT", "accepted")]
     with closing(connect("bank")) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='clients'").fetchone():
-            db.executescript(Path(__file__).with_name("mock_data.sql").read_text())
-        with db:
-            db.execute("""INSERT OR IGNORE INTO accounts(number,client_id,title,currency,balance_minor)
-                          VALUES('DEMO-BYN-1003','demo','Малый остаток','BYN',15000)""")
+        initialize_bank(db)
         app.state.db = db
         yield
 

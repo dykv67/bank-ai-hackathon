@@ -14,7 +14,7 @@ def dataset():
     rows = []
     families = {}
     seen = set()
-    for line in (ROOT / "examples.tsv").read_text().splitlines():
+    for line in (ROOT / "examples.tsv").read_text(encoding="utf-8").splitlines():
         split, label, family, variants = line.split("\t")
         assert families.setdefault(family, split) == split
         for phrase in variants.split("|"):
@@ -96,7 +96,11 @@ def train():
 def load():
     if not ARTIFACT.exists():
         return train()
-    data = json.loads(ARTIFACT.read_text())
+    try:
+        data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # A local cache made by an older Windows build can be regenerated from TSV.
+        return train()
     model = Classifier(data["examples"])
     model.threshold, model.margin = data["threshold"], data["margin"]
     model.centroid_weight = data.get("centroid_weight", 0)
@@ -111,7 +115,8 @@ if __name__ == "__main__":
         model = train()
         ARTIFACT.parent.mkdir(exist_ok=True)
         ARTIFACT.write_text(json.dumps({"examples": model.examples, "threshold": model.threshold,
-                                        "margin": model.margin, "centroid_weight": model.centroid_weight}, ensure_ascii=False))
+                                        "margin": model.margin, "centroid_weight": model.centroid_weight}, ensure_ascii=False),
+                            encoding="utf-8")
     else:
         model = load()
     rows = dataset()

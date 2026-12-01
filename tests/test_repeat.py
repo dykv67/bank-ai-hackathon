@@ -1,57 +1,17 @@
 """Exercise both real HTTP services using isolated, disposable SQLite files."""
 import json
-import os
-import socket
 import sqlite3
-import subprocess
-import sys
-import tempfile
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookiejar import CookieJar
-from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def start_service(module, env, cleanup):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        fd = sock.fileno()
-        process = subprocess.Popen(
-            [sys.executable, "-B", "-m", "uvicorn", module + ":app", "--fd", str(fd), "--no-access-log"],
-            pass_fds=(fd,), env=env, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    def stop():
-        process.terminate()
-        process.wait(timeout=10)
-    cleanup(stop)
-    url = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        if process.poll() is not None:
-            raise RuntimeError(f"{module} exited with {process.returncode}")
-        try:
-            with urlopen(url + "/openapi.json", timeout=.5):
-                return url
-        except (URLError, TimeoutError):
-            time.sleep(.05)
-    raise RuntimeError(f"{module} failed to start")
+from service_support import DemoServices
 
 
-class RepeatPaymentTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(temp.cleanup)
-        cls.folder = Path(temp.name)
-        env = dict(os.environ, BANK_DEMO_DIR=temp.name, MOCK_SIGN_RESULT="accepted")
-        env["MOCK_API_URL"] = start_service("mock_api", env, cls.addClassCleanup)
-        cls.url = start_service("app", env, cls.addClassCleanup)
-
+class RepeatPaymentTest(DemoServices, unittest.TestCase):
     def setUp(self):
         self.jar = CookieJar()
         self.browser = build_opener(HTTPCookieProcessor(self.jar))
