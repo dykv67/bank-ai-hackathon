@@ -1,134 +1,149 @@
-"""Supervised character n-gram nearest-neighbour model, trained entirely on team examples."""
+"""Train a small local multiclass linear model on authored Russian requests."""
 import argparse
 import hashlib
 import json
 import math
-import re
+import random
 from collections import Counter
 from pathlib import Path
+
+from model.benchmark import CORPUS, corpus, report
+from model.features import features
 
 ROOT = Path(__file__).parent
 ARTIFACT = ROOT / "local" / "intent.json"
 DATASET = ROOT / "examples.tsv"
+VERSION = 3
 
 
 def dataset_hash():
-    return hashlib.sha256(DATASET.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    sources = (DATASET, CORPUS / "train.txt", CORPUS / "dev.txt", ROOT / "features.py")
+    content = "\n".join(p.read_text(encoding="utf-8") for p in sources)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def dataset():
     rows = []
-    families = {}
     seen = set()
+    families = {}
     for line in DATASET.read_text(encoding="utf-8").splitlines():
         split, label, family, variants = line.split("\t")
         assert families.setdefault(family, split) == split
-        for phrase in variants.split("|"):
-            assert phrase.casefold() not in seen
-            seen.add(phrase.casefold())
-            rows.append((split, label, phrase))
+        if split != "test":
+            rows.extend((split, label, phrase) for phrase in variants.split("|"))
+    for split in ("train", "dev", "test"):
+        rows.extend((split, label, phrase) for label, phrase in corpus(split))
+    for _, _, text in rows:
+        key = " ".join(text.casefold().replace("ё", "е").split()).rstrip(".?!")
+        if key in seen:
+            raise ValueError(f"Дублирующийся пример: {text}")
+        seen.add(key)
     return rows
 
 
-def grams(text):
-    words = re.findall(r"[а-яa-z0-9]+", text.casefold().replace("ё", "е"))
-    return {word[i:i+n] for w in words for word in ["^" + w + "$"]
-            for n in (2, 3, 4) for i in range(len(word)-n+1)}
-
-
 class Classifier:
-    def __init__(self, examples):
-        self.examples = examples
-        features = [grams(phrase) for _, phrase in examples]
-        counts = Counter(g for row in features for g in row)
-        self.weights = {g: 1 + math.log((len(features)+1)/(count+1)) for g, count in counts.items()}
-        self.rows = [(label, self.vector(f)) for (label, _), f in zip(examples, features)]
-        totals = {}
-        for label, row in self.rows:
-            totals.setdefault(label, Counter()).update(row)
-        self.centroids = {}
-        for label, total in totals.items():
-            norm = math.sqrt(sum(w*w for w in total.values()))
-            self.centroids[label] = {g: w/norm for g, w in total.items()}
-        self.centroid_weight = .5
-        self.threshold = .3
-        self.margin = .06
+    def __init__(self, weights, threshold=.32, margin=.075):
+        self.weights = weights
+        self.threshold = threshold
+        self.margin = margin
 
-    def vector(self, features):
-        weights = {g: self.weights[g] for g in features if g in self.weights}
-        norm = math.sqrt(sum(w*w for w in weights.values())) or 1
-        return {g: w/norm for g, w in weights.items()}
+    def scores(self, text):
+        row = features(text)
+        ranked = sorted(
+            ((label, sum(value*row.get(key, 0) for key, value in weights.items()))
+             for label, weights in self.weights.items()),
+            key=lambda item: (-item[1], item[0]),
+        )
+        top = ranked[0][1]
+        scores = [math.exp(3 * (value - top)) for _, value in ranked]
+        scale = sum(scores)
+        return ranked[0][0], scores[0]/scale, (scores[0]-scores[1])/scale
+
+    def classify(self, text):
+        label, confidence, margin = self.scores(text)
+        rejected = confidence < self.threshold or margin < self.margin
+        return ("other" if rejected else label), rejected
 
     def predict(self, text):
-        v = self.vector(grams(text))
-        scores = {}
-        for label, row in self.rows:
-            score = sum(w*row.get(g, 0) for g, w in v.items())
-            scores[label] = max(score, scores.get(label, 0))
-        for label, centre in self.centroids.items():
-            similarity = sum(w*centre.get(g, 0) for g, w in v.items())
-            scores[label] = (1-self.centroid_weight)*scores[label] + self.centroid_weight*similarity
-        first, second = sorted(scores, key=scores.get, reverse=True)[:2]
-        if scores[first] < self.threshold or scores[first]-scores[second] < self.margin:
-            return "other"
-        return first
+        return self.classify(text)[0]
 
 
-def evaluate(model, rows):
-    pairs = [(label, model.predict(text)) for _, label, text in rows]
-    return {label: [sum(a == b == label for a, b in pairs), sum(a == label for a, b in pairs)]
-            for label in sorted({a for a, _ in pairs})}
+def fit(examples, epochs):
+    rows = [(label, features(text)) for label, text in examples]
+    labels = sorted({label for label, _ in rows})
+    weights = {label: Counter() for label in labels}
+    averages = {label: Counter() for label in labels}
+    rng = random.Random(4809)
+    for _ in range(epochs):
+        rng.shuffle(rows)
+        for label, row in rows:
+            scores = {name: sum(value*weights[name][key] for key, value in row.items()) for name in labels}
+            rival = max((name for name in labels if name != label), key=scores.get)
+            step = min(.6, max(0, (1-scores[label]+scores[rival])/2))
+            if step:
+                for key, value in row.items():
+                    weights[label][key] += step*value
+                    weights[rival][key] -= step*value
+        for label in labels:
+            averages[label].update(weights[label])
+    return Classifier({label: {key: v/epochs for key, v in row.items()} for label, row in averages.items()})
 
 
 def train():
     rows = dataset()
-    model = Classifier([(label, text) for split, label, text in rows if split == "train"])
-    dev = [r for r in rows if r[0] == "dev"]
+    training = [(label, text) for split, label, text in rows if split == "train"]
+    validation = [(label, text) for split, label, text in rows if split == "dev"]
     best = None
-    for weight in (0, .5, 1):
-        model.centroid_weight = weight
-        for threshold in (.15, .20, .25, .30, .35):
-            for margin in (.02, .05, .08):
-                model.threshold, model.margin = threshold, margin
-                metrics = evaluate(model, dev)
-                score = sum(c/n for c, n in metrics.values())
-                candidate = (score, threshold, margin, weight)
-                if best is None or candidate > best:
-                    best = candidate
-    _, model.threshold, model.margin, model.centroid_weight = best
+    for epochs in (8, 18):
+        model = fit(training, epochs)
+        scored = [(expected, *model.scores(text)) for expected, text in validation]
+        for threshold in (.25, .30, .35, .40, .45):
+            for margin in (.055, .09, .125):
+                answers = {text: (label if score >= threshold and gap >= margin else "other",
+                                  score < threshold or gap < margin)
+                           for (_, text), (_, label, score, gap) in zip(validation, scored)}
+                metrics = report(validation, answers.__getitem__)
+                # Prioritize balanced quality, with an explicit penalty for accepting out-of-domain requests.
+                value = metrics["macro_f1"] + .18 * metrics["unknown_recall"]
+                candidate = (value, threshold, margin, -epochs)
+                if best is None or candidate > best[0]:
+                    best = (candidate, model)
+    (_, threshold, margin, _), model = best
+    model.threshold, model.margin = threshold, margin
     return model
 
 
 def load():
-    if not ARTIFACT.exists():
-        return train()
-    try:
-        data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        # A local cache made by an older Windows build can be regenerated from TSV.
-        return train()
-    if data.get("dataset_hash") != dataset_hash():
-        return train()
-    model = Classifier(data["examples"])
-    model.threshold, model.margin = data["threshold"], data["margin"]
-    model.centroid_weight = data.get("centroid_weight", 0)
-    return model
+    if ARTIFACT.exists():
+        try:
+            data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
+            if data.get("version") == VERSION and data.get("dataset_hash") == dataset_hash():
+                return Classifier(data["weights"], data["threshold"], data["margin"])
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    return train()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["train", "evaluate"])
     command = parser.parse_args().command
+    rows = dataset()
     if command == "train":
         model = train()
         ARTIFACT.parent.mkdir(exist_ok=True)
-        ARTIFACT.write_text(json.dumps({"examples": model.examples, "threshold": model.threshold,
-                                        "margin": model.margin, "centroid_weight": model.centroid_weight,
-                                        "dataset_hash": dataset_hash()}, ensure_ascii=False),
-                            encoding="utf-8")
+        ARTIFACT.write_text(json.dumps({"version": VERSION, "dataset_hash": dataset_hash(),
+                                       "weights": model.weights, "threshold": model.threshold,
+                                       "margin": model.margin}, ensure_ascii=False), encoding="utf-8")
     else:
         model = load()
-    rows = dataset()
-    print("threshold", model.threshold, "margin", model.margin)
-    for split in (["dev"] if command == "train" else ["test"]):
-        print(split, evaluate(model, [r for r in rows if r[0] == split]))
+    split = "dev" if command == "train" else "test"
+    metrics = report([(label, text) for part, label, text in rows if part == split], model.classify)
+    print(f"{split} n={metrics['size']}, accuracy={metrics['accuracy']:.3f}, macro-F1={metrics['macro_f1']:.3f}, "
+          f"refusal={metrics['refusal_rate']:.3f}, threshold={model.threshold}, margin={model.margin}")
+    for label, row in metrics["per_class"].items():
+        print(f"{label}: precision={row['precision']:.3f} recall={row['recall']:.3f} F1={row['f1']:.3f}")
+
+
+if __name__ == "__main__":
+    main()
