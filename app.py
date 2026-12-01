@@ -1,3 +1,5 @@
+import json
+import time
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -10,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from model.intent import load
-from bank_client import Bank, BankError
+from bank_client import Bank, BankError, display_document
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
 from workflow import (conversation, decide, initialize, invalidate, make_snapshot,
                       save_preview, validate_context)
@@ -84,7 +86,7 @@ class Intent(StrEnum):
 
 
 def parse_intent(message):
-    text = message.casefold().replace("ё", "е").strip(" .!?")
+    text = message.casefold().replace("ё", "е").strip(" .!")
     choices = {"да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM,
                "подтверждаю": Intent.CONFIRM, "нет": Intent.CANCEL, "отмена": Intent.CANCEL}
     if text in choices:
@@ -117,21 +119,42 @@ def select_context(selection: Selection, request: Request, response: Response):
         number = selection.account if selection.account is not None else accounts[0]
         if number not in accounts:
             raise HTTPException(422, "Счёт не принадлежит выбранному профилю.")
-        if (s["client_id"], s["account"]) != (selection.client_id, number):
-            with db:
-                invalidate(db, s)
-                db.execute("UPDATE sessions SET client_id=?, account=? WHERE id=?", (selection.client_id, number, s["id"]))
-        return {"profile": profile, "context": {"client_id": selection.client_id, "account": number}}
+        result = {"profile": profile, "context": {"client_id": selection.client_id, "account": number}}
+        if (s["client_id"], s["account"]) == (selection.client_id, number):
+            return result
+        pending = db.execute("""SELECT snapshot FROM drafts WHERE version=? AND session_id=?
+            AND client_id=? AND state='pending' AND expires>?""",
+            (s["version"], s["id"], selection.client_id, time.time())).fetchone()
+        with db:
+            invalidate(db, s)
+            db.execute("UPDATE sessions SET client_id=?, account=? WHERE id=?", (selection.client_id, number, s["id"]))
+        if pending:
+            source = json.loads(pending["snapshot"])
+            updated = db.execute("SELECT * FROM sessions WHERE id=?", (s["id"],)).fetchone()
+            bank = Bank(db, selection.client_id, uuid4().hex)
+            try:
+                reply = lookup(bank, source["details"]["unp"], number, True)
+            except (BankError, ValueError):
+                reply = {"message": "Счёт изменён. Для сверки реквизитов запросите новый повтор."}
+            if "snapshot" in reply:
+                reply = save_preview(db, updated, bank, reply["snapshot"])
+            elif "account_choice" in reply:
+                with db:
+                    db.execute("UPDATE sessions SET intent=?,explanation=? WHERE id=?",
+                               (reply.pop("account_choice"), reply["message"], s["id"]))
+            result["followup"] = reply
+        return result
 
 
 @app.get("/api/operations")
 def operations(request: Request, response: Response, client_id: str, account: str):
     with conversation(request, response) as (db, s):
         validate_context(s, Context(client_id=client_id, account=account))
-        return Bank(db, client_id, uuid4().hex).get("/operations", accountNumber=account)
+        docs = Bank(db, client_id, uuid4().hex).get("/operations", accountNumber=account)
+        return [display_document(d) for d in docs]
 
 
-def lookup(bank, name, number, repeat):
+def lookup(bank, name, number, repeat, approved_source=None):
     matches = bank.get("/counterparties", name=name)
     if not matches:
         return {"message": "Поставщик не найден. Проверьте название или укажите УНП.", "awaiting_supplier": True}
@@ -140,14 +163,19 @@ def lookup(bank, name, number, repeat):
         return {"message": f"Есть несколько совпадений. Укажите полное название или УНП.\n{options}",
                 "awaiting_supplier": True}
     supplier = matches[0]
-    documents = bank.get("/documents", counterpartyId=supplier["id"], accountNumber=number,
+    documents = bank.get("/documents", counterpartyId=supplier["id"],
+                         **({} if repeat else {"accountNumber": number}),
                          docType=PAYMENT_TYPE, statusId=EXECUTED_STATUS, limit=1)
     if not documents:
         return {"message": f'В демо-истории этого счёта для {supplier["name"]} нет исполненных платежей. Можно указать другого поставщика.',
                 "awaiting_supplier": True}
     document = documents[0]
     if repeat:
-        snapshot = make_snapshot(document, supplier, bank.get(), number)
+        previous = document["payer_account"]
+        if previous != number and approved_source != document["id"] + ":" + previous:
+            return {"message": f'Последний платёж был со счёта {previous}. Для повтора выбран счёт {number}. Для нового превью напишите «Использовать выбранный счёт».',
+                    "account_choice": f'account:{supplier["unp"]}:{document["id"]}:{previous}'}
+        snapshot = make_snapshot(document, supplier, bank.get(), number, previous)
         return {"snapshot": snapshot}
 
     executed_at = document["executed_at"]
@@ -187,7 +215,11 @@ def chat(body: ChatRequest, request: Request, response: Response):
                 invalidate(db, s)
             return {"message": "Можно найти или повторить последний платёж поставщику. Для повтора запросите превью заново."}
         try:
-            reply = lookup(bank, body.message, s["account"], s["intent"] == Intent.REPEAT)
+            if (s["intent"] or "").startswith("account:") and body.message.casefold() == "использовать выбранный счёт":
+                _, unp, source = s["intent"].split(":", 2)
+                reply = lookup(bank, unp, s["account"], True, source)
+            else:
+                reply = lookup(bank, body.message, s["account"], bool(s["intent"] and s["intent"] != Intent.SEARCH))
         except BankError:
             reply = {"message": "История платежей временно недоступна. Попробуйте отправить название ещё раз.",
                      "awaiting_supplier": True}
@@ -201,5 +233,5 @@ def chat(body: ChatRequest, request: Request, response: Response):
             explanation = f'Источник — {p.source} · {p.document_id}. Это последний исполненный платёж выбранного счёта.'
         with db:
             db.execute("UPDATE sessions SET intent=?,explanation=? WHERE id=?",
-                       (s["intent"] if reply.get("awaiting_supplier") else None, explanation, s["id"]))
+                       (reply.get("account_choice") or (s["intent"] if reply.get("awaiting_supplier") else None), explanation, s["id"]))
         return reply

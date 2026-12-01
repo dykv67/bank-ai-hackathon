@@ -270,3 +270,23 @@ td small { display: block; color: var(--muted); }
     .assistant-entry { align-items: flex-start; flex-direction: column; }
     .tabs { gap: 1.1rem; padding-inline: 1rem; }
 }
+
+@media (max-width: 32rem) {
+    main { padding: .8rem; }
+    .chat { min-height: 0; }
+    .conversation { max-height: 46vh; min-height: 6rem; }
+    .suggestions { gap: .25rem; }
+    .suggestions button { font-size: .875rem; padding: .35rem; margin-bottom: .2rem; }
+    #history table, #history tbody, #history tr, #history td { display: block; }
+    #history thead { position: absolute; clip-path: inset(50%); }
+    #history td { padding: .1rem .5rem; border: 0; }
+    #history tr { border-bottom: 1px solid var(--line); padding: .6rem 0; }
+}
+
+/* WebView 74 lacks flex gap and clamp(). Keep controls separated on Android 10. */
+@supports not (width: clamp(1rem, 2vw, 3rem)) {
+    .tabs a + a { margin-left: 1rem; }
+    .balance-card, .profile-card, .assistant-entry, .conversation { padding: .8rem; }
+    .dashboard > section + section { margin-top: .6rem; }
+    .decision button + button { margin-left: .4rem; }
+}

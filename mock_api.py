@@ -17,7 +17,7 @@ DEFAULT_ACCOUNT = "DEMO-BYN-1001"
 PAYMENT_TYPE = "PAYDOCBY"
 EXECUTED_STATUS = 17041
 STATUS = {10: "Черновик", 20: "Заполнен", 31: "Ожидает вторую подпись", 32: "Отклонён",
-          17020: "Принят в симуляции", 17041: "Исполнен"}
+          17020: "Принят банком", 17041: "Исполнен"}
 SIGN_RESULTS = {"accepted": 17020, "second_signature": 31, "rejected": 32}
 SERVICE_TOKEN = os.environ.get("MOCK_SERVICE_TOKEN", "local-demo-service")
 
@@ -28,6 +28,9 @@ async def lifespan(app):
     with closing(connect("bank")) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='clients'").fetchone():
             db.executescript(Path(__file__).with_name("mock_data.sql").read_text())
+        with db:
+            db.execute("""INSERT OR IGNORE INTO accounts(number,client_id,title,currency,balance_minor)
+                          VALUES('DEMO-BYN-1003','demo','Малый остаток','BYN',15000)""")
         app.state.db = db
         yield
 
@@ -65,6 +68,8 @@ def public_doc(row):
     data.pop("create_key", None)
     data.pop("sign_key", None)
     data["status"] = STATUS.get(data["status_id"], "Статус не подтверждён")
+    if data["status_id"] == 32:
+        data["reason"] = "Отклонено правилом тестового банка."
     return data
 
 

@@ -2,7 +2,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="32"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <application android:label="Бизнес-банк · Демо" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="true" android:allowBackup="false">
-        <activity android:name=".BankActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|keyboardHidden|screenSize">
+        <activity android:hardwareAccelerated="false" android:name=".BankActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|keyboardHidden|screenSize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
     </application>

@@ -2,12 +2,13 @@ import json
 import secrets
 import time
 from contextlib import closing, contextmanager
+from decimal import Decimal
 from threading import Lock
 from uuid import uuid4
 
 from fastapi import HTTPException
 
-from bank_client import BankError
+from bank_client import BankError, display_document
 from mock_api import DEFAULT_ACCOUNT, DEMO_CLIENT_ID, EXECUTED_STATUS, PAYMENT_TYPE
 from storage import connect
 
@@ -31,8 +32,10 @@ def initialize():
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,
             time TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
             run_id TEXT NOT NULL, request_id TEXT, event TEXT NOT NULL, route TEXT,
-            http_code INTEGER, outcome TEXT, document_id TEXT);
+            http_code INTEGER, outcome TEXT, document_id TEXT, bank_status_id INTEGER);
         """)
+        if "bank_status_id" not in {row["name"] for row in db.execute("PRAGMA table_info(events)")}:
+            db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
 
 
 @contextmanager
@@ -60,16 +63,22 @@ def validate_context(s, context):
         raise HTTPException(409, "Выбранный профиль или счёт изменился. Обновите страницу.")
 
 
-def make_snapshot(document, supplier, profile, account_number):
+def make_snapshot(document, supplier, profile, account_number, source_account=None):
     payer = next((a for a in profile["accounts"] if a["number"] == account_number), None)
     if (not payer or payer["client_id"] != profile["id"] or supplier["client_id"] != profile["id"]
             or document["status_id"] != EXECUTED_STATUS or document["doc_type"] != PAYMENT_TYPE
-            or document["payer_account"] != account_number or document["currency"] != payer["currency"]
+            or document["payer_account"] != (source_account or account_number)
+            or document["payer_account"] not in {a["number"] for a in profile["accounts"]}
+            or not document["currency"] or document["currency"] != payer["currency"]
+            or any(not isinstance(document.get(k), str) or not document[k].strip()
+                   for k in DETAIL_FIELDS if k != "amount_minor")
             or (document["counterparty_id"], document["supplier"], document["unp"], document["recipient_account"])
             != (supplier["id"], supplier["name"], supplier["unp"], supplier["recipient_account"])
-            or document["amount_minor"] <= 0 or not document["purpose"].strip()):
+            or type(document["amount_minor"]) is not int or document["amount_minor"] <= 0):
         raise ValueError("Реквизиты платежа расходятся с профилем или справочником. Проверьте исходную операцию.")
-    return {"details": {field: document[field] for field in DETAIL_FIELDS}, "source_id": document["id"],
+    details = {field: document[field] for field in DETAIL_FIELDS}
+    details["payer_account"] = account_number
+    return {"details": details, "source_account": document["payer_account"], "source_id": document["id"],
             "source_date": (document["executed_at"] or document["document_date"])[:10],
             "source": f'Локальный mock API · {document["doc_type"]} · {document["id"]}'}
 
@@ -104,22 +113,28 @@ def finish(db, draft, state, message, explanation, doc_id=None):
 def describe_confirmation(snapshot):
     details = snapshot["details"]
     units, cents = divmod(details["amount_minor"], 100)
-    return (f'Последний исполненный платёж по выбранному счёту — {snapshot["source"]}. '
+    return (f'Исходный исполненный платёж — {snapshot["source"]}. '
             f'Вы подтвердили повтор на {units},{cents:02} {details["currency"]} для {details["supplier"]}, '
             f'со счёта {details["payer_account"]} на счёт {details["recipient_account"]}. '
             f'Назначение — {details["purpose"]}.')
 
 
-def reconcile(db, bank, draft, snapshot, step, doc_id):
+def reconcile(db, bank, draft, snapshot, step, doc_id, lost_response=False):
     # A missing response does not imply a failed bank write. Resolve using reads only.
     try:
         doc = (bank.get(f"/documents/{doc_id}") if doc_id else
                bank.get(f'/created/{draft["version"]}-create'))
+        doc = display_document(doc)
         doc_id = doc["id"]
         message = f'Шаг «{step}» прерван. Документ {doc_id}. Mock API сообщает статус «{doc["status"]}».'
+        if doc.get("note"):
+            message += " " + doc["note"]
         state = "stopped"
+        if lost_response and doc["status_id"] in (10, 20):
+            state = "uncertain"
+            message += " Статус не подтверждён: ответ на запрос записи потерян."
     except BankError:
-        message = f'Шаг «{step}» прерван. Статус документа не подтверждён.'
+        message = f'Шаг «{step}» прерван. Статус не подтверждён.'
         state = "uncertain"
     return finish(db, draft, state, message, describe_confirmation(snapshot) + " " + message, doc_id)
 
@@ -132,7 +147,7 @@ def decide(db, s, bank, version, confirm):
     bank.run_id = version
     snapshot = json.loads(draft["snapshot"])
     if draft["state"] in {"processing", "uncertain"}:
-        return reconcile(db, bank, draft, snapshot, "проверка результата", draft["document_id"])
+        return reconcile(db, bank, draft, snapshot, "проверка результата", draft["document_id"], True)
     if draft["result"]:
         return json.loads(draft["result"])
     if draft["expires"] <= time.time():
@@ -146,12 +161,34 @@ def decide(db, s, bank, version, confirm):
     details = snapshot["details"]
     try:
         doc = bank.get(f'/documents/{snapshot["source_id"]}')
-        suppliers = bank.get("/counterparties", name=details["unp"])
-        if len(suppliers) != 1 or make_snapshot(doc, suppliers[0], bank.get(), s["account"]) != snapshot:
+        suppliers = bank.get("/counterparties", name=doc["unp"])
+        profile = bank.get()
+        if len(suppliers) != 1:
             raise ValueError("Реквизиты изменились.")
-    except (ValueError, KeyError, BankError):
+        revised = make_snapshot(doc, suppliers[0], profile, s["account"], snapshot.get("source_account", s["account"]))
+        if revised != snapshot:
+            bank.run_id = uuid4().hex
+            reply = save_preview(db, s, bank, revised)
+            reply["message"] = "Реквизиты изменились. Проверьте новое превью и подтвердите отдельно."
+            return reply
+    except BankError:
+        message = "Не удалось проверить реквизиты и актуальный остаток. Повторите проверку позже."
+        return finish(db, draft, "blocked", message, message)
+    except (ValueError, KeyError, TypeError):
         return finish(db, draft, "blocked", "Не удалось подтвердить актуальность реквизитов. Запросите новое превью.",
                       "Сверка с источником или справочником не прошла. Повтор остановлен до создания документа.")
+
+    payer = next(a for a in profile["accounts"] if a["number"] == s["account"])
+    balance = payer.get("balance_minor")
+    if type(balance) is not int:
+        message = "Не удалось проверить остаток. Обновите данные счёта и запросите повтор."
+        return finish(db, draft, "blocked", message, message)
+    if balance < details["amount_minor"]:
+        def amount(minor):
+            return f"{Decimal(minor).scaleb(-2):.2f}".replace(".", ",") + " " + details["currency"]
+        message = (f"Недостаточно средств. Платёж {amount(details['amount_minor'])}, "
+                   f"остаток {amount(balance)}. Выберите другой счёт на главной или пополните баланс.")
+        return finish(db, draft, "blocked", message, message)
 
     with db:
         claimed = db.execute("""UPDATE drafts SET state='processing'
@@ -182,7 +219,11 @@ def decide(db, s, bank, version, confirm):
         signed = bank.call("POST", route + "/sign", key=version + "-sign")
         if signed["id"] != doc_id or any(signed[k] != v for k, v in details.items()):
             raise ValueError("document mismatch")
+        signed = display_document(signed)
         message = f'Документ {doc_id}. Статус mock API — «{signed["status"]}» ({signed["status_id"]}).'
-    except (BankError, ValueError, KeyError, TypeError):
-        return reconcile(db, bank, draft, snapshot, step, doc_id)
+        if signed.get("note"):
+            message += " " + signed["note"]
+    except (BankError, ValueError, KeyError, TypeError) as error:
+        return reconcile(db, bank, draft, snapshot, step, doc_id,
+                         isinstance(error, BankError) and error.lost_response)
     return finish(db, draft, "complete", message, describe_confirmation(snapshot) + " " + message, doc_id)
