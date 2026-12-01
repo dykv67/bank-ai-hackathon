@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from datetime import date
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from model.intent import load
-from model.requests import (FORECAST_WHY, Intent, PaymentQuery, forecast_horizon,
+from model.requests import (EARLIER, FORECAST_WHY, SUPPORT, Intent, PaymentQuery, forecast_horizon,
                             forecast_period_reply, normalize, parse_message)
 from forecast import MAX_HORIZON, analyze, history
 from bank_client import Bank, BankError, display_document
@@ -168,8 +169,11 @@ def lookup(bank, query, number, repeat, approved_source=None):
             return {"message": f"Есть несколько совпадений. Укажите полное название или УНП.\n{options}",
                     "awaiting_supplier": True}
         supplier = matches[0]
+        if (repeat or query.repeat_after) and supplier.get("match") != "exact":
+            return {"message": f'В справочнике близкое совпадение — {supplier["name"]} (УНП {supplier["unp"]}). '
+                    "Введите точное название или УНП для подготовки повтора.", "awaiting_supplier": True}
         documents = bank.get("/documents", counterpartyId=supplier["id"],
-                             **({} if repeat else {"accountNumber": number}), **query.filters(),
+                             **({} if repeat and not query.selected_only else {"accountNumber": number}), **query.filters(),
                              docType=PAYMENT_TYPE, statusId=EXECUTED_STATUS, limit=1)
         if not documents:
             scope = " с указанными параметрами" if query.filters() else ""
@@ -207,6 +211,9 @@ def resolve_query(db, s, bank, intent, query, approved_source=None):
         return save_preview(db, s, bank, reply["snapshot"])
 
     payment = reply.get("payment")
+    if payment and query.repeat_after:
+        next_reply = resolve_query(db, s, bank, Intent.REPEAT, PaymentQuery(document_id=payment.document_id))
+        return {**next_reply, "payment": payment}
     explanation = reply["message"]
     if payment:
         explanation = f'Источник — {payment.source} · {payment.document_id}. Банк вернул исполненный платёж по запросу.'
@@ -214,7 +221,7 @@ def resolve_query(db, s, bank, intent, query, approved_source=None):
     if query.document_id and reply.get("awaiting_supplier"):
         query = replace(query, document_id=None)
     if payment:
-        query = replace(query, supplier=payment.supplier, document_id=None)
+        query = replace(query, supplier=payment.supplier, document_id=None, before_id=None)
     with db:
         db.execute("""UPDATE sessions SET intent=?,query=?,explanation=?,
             last_document_id=COALESCE(?,last_document_id) WHERE id=?""",
@@ -238,11 +245,13 @@ def resolve_forecast(db, s, bank, message):
         invalidate(db, s)
     result = None
     outcome = "error"
+    stage = "balance"
     try:
         account = bank.get("/account-balance", accountNumber=s["account"])
         if account["client_id"] != s["client_id"] or account["number"] != s["account"]:
             raise BankError("Банк вернул баланс другого счёта.")
         as_of = date.fromisoformat(account["as_of"])
+        stage = "period"
         try:
             end = forecast_horizon(message, as_of)
             if not 1 <= (end - as_of).days <= MAX_HORIZON:
@@ -251,19 +260,69 @@ def resolve_forecast(db, s, bank, message):
             answer = f"Укажите будущую дату после {as_of:%d.%m.%Y} в пределах года. Например, «через неделю»."
             outcome = "period_required"
         else:
+            stage = "history"
             start, rows = history(bank, account)
+            stage = "calculation"
             result = analyze(rows, account, start, end)
             outcome = result["status"]
             answer = FORECAST_MESSAGES[outcome]
     except (BankError, KeyError, TypeError, ValueError):
-        answer = "Не удалось получить баланс или историю выбранного счёта. Повторите запрос позже."
+        explanations = {
+            "balance": "Не удалось получить баланс и валюту выбранного счёта. Без них остаток рассчитать нельзя.",
+            "history": "Не удалось получить историю исполненных операций. Без неё нельзя оценить будущие списания.",
+            "calculation": "Полученных данных недостаточно для корректного расчёта остатка.",
+        }
+        answer = explanations.get(stage, "Не удалось проверить дату расчёта.") + " Повторите запрос позже."
     saved = json.dumps(result) if result is not None else s["forecast_result"]
+    attempt = {"stage": stage, "outcome": outcome, "run_id": bank.run_id, "message": answer,
+               "shown": result is not None}
     with db:
-        db.execute("UPDATE sessions SET intent=?,forecast_result=?,explanation=? WHERE id=?",
-                   (Intent.FORECAST, saved, answer, s["id"]))
+        db.execute("UPDATE sessions SET intent=?,forecast_result=?,forecast_attempt=?,explanation=? WHERE id=?",
+                   (Intent.FORECAST, saved, json.dumps(attempt), answer, s["id"]))
         db.execute("INSERT INTO events(run_id,event,outcome) VALUES(?,?,?)",
                    (bank.run_id, "forecast", outcome))
     return {"message": answer, "forecast": result}
+
+
+def explain_forecast(s, previous_success=False):
+    attempt = json.loads(s["forecast_attempt"]) if s["forecast_attempt"] else None
+    result = json.loads(s["forecast_result"]) if s["forecast_result"] else None
+    if previous_success:
+        if not result:
+            return {"message": "В этой сессии ещё нет сохранённого успешного прогноза по выбранному счёту."}
+        day = date.fromisoformat(result["as_of"]).strftime("%d.%m.%Y")
+        return {"message": f"Сохранённый успешный прогноз на дату расчёта {day}. Данные относятся к предыдущему расчёту.",
+                "forecast": result, "forecast_details": True}
+    if attempt and not attempt["shown"]:
+        return {"message": "Последняя попытка прогноза завершилась без расчёта. " + attempt["message"]}
+    if not attempt and (s["explanation"] or "").startswith(("Не удалось", "Укажите будущую дату")):
+        return {"message": s["explanation"]}
+    if result:
+        return {"message": "Детали показанного расчёта по данным mock API.",
+                "forecast": result, "forecast_details": True}
+    return {"message": s["explanation"] or "Сначала запросите прогноз с периодом."}
+
+
+def describe_new_request(db, s, slots, error=None):
+    missing = []
+    if slots.amount_minor is None:
+        missing.append("сумму")
+    elif not slots.currency:
+        missing.append("валюту")
+    if not slots.supplier:
+        missing.append("получателя")
+    if missing:
+        answer = "Уточните " + " и ".join(missing) + "."
+    else:
+        answer = ("Сумма и получатель указаны. В демо доступен повтор исполненного платежа. "
+                  "Могу найти предыдущий платёж этому получателю, если хотите использовать его реквизиты.")
+    if error:
+        answer = error + " " + answer
+    with db:
+        invalidate(db, s)
+        db.execute("UPDATE sessions SET intent=?,query=?,explanation=? WHERE id=?",
+                   (Intent.NEW, json.dumps(asdict(slots)), answer, s["id"]))
+    return {"message": answer, "awaiting_supplier": bool(missing == ["получателя"])}
 
 
 @app.post("/api/chat", response_model=ChatReply)
@@ -271,15 +330,16 @@ def chat(body: ChatRequest, request: Request, response: Response):
     with conversation(request, response) as (db, s):
         validate_context(s, body.context)
         bank = Bank(db, s["client_id"], uuid4().hex)
-        command = parse_message(body.message, request.app.state.classifier)
-        intent, query = command.intent, command.query
         previous = s["intent"] or ""
+        command = parse_message(body.message, request.app.state.classifier, payment_slots=previous == Intent.NEW)
+        intent, query = command.intent, command.query
         supplier_pending = previous in (Intent.SEARCH, Intent.REPEAT)
-        if previous == Intent.FORECAST and FORECAST_WHY.search(normalize(body.message)):
-            if s["forecast_result"]:
-                return {"message": "Детали показанного расчёта по данным mock API.",
-                        "forecast": json.loads(s["forecast_result"]), "forecast_details": True}
-            return {"message": s["explanation"] or "Сначала запросите прогноз с периодом."}
+        text = normalize(body.message)
+        if previous == Intent.FORECAST:
+            if re.search(r"\b(?:прошл|предыдущ|последн)\w*\s+успешн\w*\s+прогноз", text):
+                return explain_forecast(s, previous_success=True)
+            if intent == Intent.WHY or FORECAST_WHY.search(text):
+                return explain_forecast(s)
         if intent == Intent.FORECAST or (previous == Intent.FORECAST and forecast_period_reply(body.message)):
             return resolve_forecast(db, s, bank, body.message)
         # A low-confidence classifier result during a supplier clarification is a slot reply.
@@ -292,19 +352,42 @@ def chat(body: ChatRequest, request: Request, response: Response):
             with db:
                 invalidate(db, s)
             return {"message": "Запрос отменён."}
-        if intent in (Intent.CONFIRM, Intent.CANCEL):
-            return decide(db, s, bank, body.version, intent == Intent.CONFIRM)
+        if intent == Intent.CONFIRM and command.explicit:
+            return decide(db, s, bank, body.version, True)
+        if intent == Intent.CANCEL:
+            return decide(db, s, bank, body.version or s["version"], False)
         if intent == Intent.ACCOUNT and previous.startswith("account:"):
             # Prior versions stored the UNP before the source document ID.
             source, payer = previous.split(":")[-2:]
             return resolve_query(db, s, bank, Intent.REPEAT, PaymentQuery(document_id=source),
                                  approved_source=f"{source}:{payer}")
+        if s["version"] and query.amount_minor is not None and not command.explicit:
+            with db:
+                invalidate(db, s)
+            return {"message": "Повтор сохраняет исходную сумму. Для поиска по сумме явно укажите, что нужен поиск."}
+        if intent == Intent.NEW and (command.explicit or (not s["query"] and not body.awaiting_supplier)):
+            if previous == Intent.NEW and not command.clarification:
+                query = PaymentQuery(**json.loads(s["query"])).merge(query)
+            return describe_new_request(db, s, query, command.clarification)
+        if previous == Intent.NEW and not command.explicit:
+            slots = PaymentQuery(**json.loads(s["query"]))
+            if command.clarification and intent != Intent.NEW:
+                return {"message": command.clarification}
+            return describe_new_request(db, s, slots.merge(query), command.clarification)
         if command.clarification:
             if not supplier_pending or s["version"]:
                 with db:
                     invalidate(db, s)
             return {"message": command.clarification, "awaiting_supplier": supplier_pending}
+        if EARLIER.fullmatch(text.strip(" .?!")) and s["query"] and s["last_document_id"] and not s["version"]:
+            previous_query = PaymentQuery(**json.loads(s["query"]))
+            if previous_query.supplier:
+                return resolve_query(db, s, bank, Intent.SEARCH,
+                                     replace(previous_query, before_id=s["last_document_id"]))
         if intent in (Intent.SEARCH, Intent.REPEAT):
+            if command.reference and supplier_pending and not query.supplier:
+                return {"message": "Сначала уточните операцию текущего запроса. " + ASK_SUPPLIER,
+                        "awaiting_supplier": True}
             with db:
                 invalidate(db, s)
             if command.reference and query.supplier:
@@ -326,4 +409,4 @@ def chat(body: ChatRequest, request: Request, response: Response):
             return resolve_query(db, s, bank, Intent.SEARCH, PaymentQuery(**json.loads(s["query"])).merge(query))
         with db:
             invalidate(db, s)
-        return {"message": "Доступны поиск, повтор исполненного платежа и объяснение результата. Попробуйте «Найди последний платёж поставщику Север Снаб»."}
+        return {"message": SUPPORT + " Попробуйте «Найди последний платёж поставщику Север Снаб»."}

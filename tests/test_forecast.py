@@ -145,6 +145,36 @@ class ForecastHTTPTest(DemoServices, unittest.TestCase):
         self.assertEqual(self.chat("да", version=preview["version"])["state"], "stale")
         self.assertEqual(self.sql("SELECT count(*) FROM write_calls"), [(0,)])
 
+    def test_error_after_success_explains_latest_attempt_instead_of_old_card(self):
+        success = self.chat("Хватит ли денег до конца месяца?")["forecast"]
+        self.sql("ALTER TABLE documents RENAME TO documents_offline")
+        try:
+            failed = self.chat("А на следующей неделе?")
+            self.assertIsNone(failed["forecast"])
+            self.assertIn("историю исполненных операций", failed["message"])
+            why = self.chat("Почему?")
+            self.assertIsNone(why["forecast"])
+            self.assertIn("Без неё нельзя оценить", why["message"])
+            past = self.chat("Покажи предыдущий успешный прогноз")
+            self.assertEqual(past["forecast"], success)
+            self.assertIn("01.12.2026", past["message"])
+        finally:
+            self.sql("ALTER TABLE documents_offline RENAME TO documents")
+        self.post("/api/context", {"client_id": "studio", "account": "DEMO-BYN-2001"})
+        self.assertIsNone(self.chat("Почему?")["forecast"])
+        self.assertEqual(self.sql("SELECT count(*) FROM write_calls"), [(0,)])
+
+    def test_invalid_period_after_success_explains_the_period_error(self):
+        month = self.chat("Хватит ли денег до конца месяца?")["forecast"]
+        week = self.chat("А на следующей неделе?")["forecast"]
+        self.assertEqual(week["period_to"], "2026-12-13")
+        self.assertNotEqual(month, week)
+        self.assertEqual(self.chat("Почему?")["forecast"], week)
+        self.assertIsNone(self.chat("Хватит ли денег до 31.02.2027?")["forecast"])
+        why = self.chat("Как ты это посчитал?")
+        self.assertIsNone(why["forecast"])
+        self.assertIn("Укажите будущую дату", why["message"])
+
 
 class ForecastGeneratorTest(unittest.TestCase):
     def test_two_independent_populations_and_quarterly_schedule(self):

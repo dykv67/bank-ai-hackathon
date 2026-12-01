@@ -19,6 +19,8 @@ class Intent(StrEnum):
     CANCEL = "cancel"
     ACCOUNT = "account"
     FORECAST = "forecast"
+    NEW = "new"
+    CLARIFY = "clarify"
     OTHER = "other"
 
 
@@ -30,6 +32,9 @@ class PaymentQuery:
     currency: str | None = None
     date_from: str | None = None
     date_to: str | None = None
+    before_id: str | None = None
+    repeat_after: bool | None = None
+    selected_only: bool | None = None
 
     def merge(self, update):
         return replace(self, **{field.name: getattr(update, field.name) for field in fields(update)
@@ -37,7 +42,7 @@ class PaymentQuery:
 
     def filters(self):
         params = {"amountMinor": self.amount_minor, "currency": self.currency,
-                  "dateFrom": self.date_from, "dateTo": self.date_to}
+                  "dateFrom": self.date_from, "dateTo": self.date_to, "beforeId": self.before_id}
         return {key: value for key, value in params.items() if value is not None}
 
     def matches(self, doc):
@@ -57,19 +62,28 @@ class Command:
     clarification: str | None = None
 
 
-SEARCH = re.compile(r"(най[дт]|наид|ищ|поищ|поиск|покаж|показ|посмотр|смотр|глян|отыщ|провер)")
+SEARCH = re.compile(r"(най[дт]|наид|ищ|поищ|поиск|покаж|показ|посмотр|смотр|глян|разыщ|отыщ|провер|достан|подним|сверь)")
 REPEAT = re.compile(r"(повтор|дублир|продублир|воспроизвед|скопир|снова|опять)")
-PAYMENT = re.compile(r"(плат[её][жш]|оплат|заплат|перевод|перечисл|транзакц|операц|платил|поручен)")
+PAYMENT = re.compile(r"(плат[её]?[жш]|оплат|заплат|перевод|перечисл|транзакц|операц|платил|поручен|проводк|квитанц)")
 RECENT = re.compile(r"(последн|предыдущ|прежн|недавн|прошл|крайн|свеж|ласт$)")
 COUNTERPARTY = re.compile(r"(поставщик|контрагент|получател|компани|организаци)")
 EDIT = re.compile(r"(поменя|измени|изменить|замени|исправ|отредакт|установи)")
 UNSUPPORTED = re.compile(r"(кредит|ипотек|депозит|инвестици|парол|погод|пицц|реклам)")
+NEW_ACTION = re.compile(r"\b(?:переведи|перечисли|отправь|перекинь|заплати|оплати|выпиши|оформи)\b")
+TRANSFER_OBJECT = re.compile(r"\b(?:деньг\w*|денег|средств\w*|платеж\w*|счет\w*|поставщик\w*|это|\d+)\b")
+EARLIER = re.compile(r"^(?:а\s+)?(?:предыдущ\w*|предшествующ\w*|раньше|более ранн\w*)(?:\s+(?:платеж\w*|операци\w*|документ\w*))?$")
+SEQUENCE = re.compile(r"\s+(?:и(?:\s+затем)?|а\s+потом)\s+повтори\s+(?:его|этот\s+платеж|эту\s+операцию)$")
+SELECTED = re.compile(r"\b(?:по|с|на)\s+(?:(?:этот|этого|этом)|(?:выбранн|текущ|активн)\w*)\s+счет\w*\b")
+SUPPORT = "Доступны поиск, повтор исполненного платежа, прогноз остатка по счёту и объяснение результата."
 KNOWN_ACTIONS = {"найди", "поищи", "покажи", "покажите", "посмотри", "повтори", "скопируй", "дублируй"}
-FILLERS = frozenset("""а бы в во для из и мне мы наш нашу наши нашему нашим от по пожалуйста про
+FILLERS = frozenset("""а бы в во о об для из и мне мы наш нашу наши нашему нашим от по пожалуйста про
     прошу хочу можно надо нужно интересует давай дай смогли сможешь какой какую какая как когда где
-    был была было были у что самый сведения опять тогда лучше теперь вместо
+    был была было были у что самый сведения опять тогда лучше теперь вместо в пользу за на
     этот эту это тот ту то его ее они их же раз еще сведения информацию историю
-    выписке выписку быстро через поручение последний платеж поставщику унп сумму сумма""".split())
+    выписке выписку архиве архив быстро через поручение последний платеж поставщику унп сумму сумма
+    перечисли отправь переведи перекинь заплати оплати выпиши оформи новый новое нового новому
+    идут деньги денег средств средства счет счета счету еще раз уже исполненный совершенный
+    исполненную проведенный завершенную номер дату начисление""".split())
 DEMO_CURRENCIES = {"byn": "BYN", "руб": "BYN", "рубль": "BYN", "рубля": "BYN", "рублей": "BYN",
                    "usd": "USD", "доллар": "USD", "доллара": "USD", "долларов": "USD",
                    "eur": "EUR", "евро": "EUR", "rub": "RUB"}
@@ -87,7 +101,7 @@ DAY = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})"
 FORECAST = re.compile(
     r"\b(?:прогноз\w*|хватит\s+ли|(?:не\s+)?хват\w+\s+(?:денег|средств)|"
     r"остан(?:ется|утся)|законч(?:атся|ится)\s+(?:деньги|средства)|"
-    r"регулярн\w*\s+(?:расход\w*|списан\w*|платеж\w*)|предстоит\s+оплатить|"
+    r"(?:регулярн\w*|предстоящ\w*|будущ\w*)\s+(?:расход\w*|списан\w*|платеж\w*)|предстоит\s+оплатить|"
     r"что\s+(?:мне\s+)?(?:надо|нужно)\s+будет\s+оплатить|кассов\w*\s+разрыв)\b"
 )
 FORECAST_WHY = re.compile(r"(как.*посчитал|откуда.*цифр|операци\w*.*учит\w*|почему|объясн|поясн)")
@@ -98,7 +112,70 @@ FORECAST_PERIOD = re.compile(rf"\b(?:до\s+|к\s+|через\s+|на\s+)?(?:{DA
 
 
 def normalize(text):
-    return text.casefold().replace("ё", "е")
+    return text.casefold().replace("ё", "е").replace("−", "-")
+
+
+AMOUNT_WORDS = {
+    "ноль": 0, "один": 1, "одна": 1, "одну": 1, "два": 2, "две": 2, "три": 3,
+    "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9,
+    "десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13, "четырнадцать": 14,
+    "пятнадцать": 15, "шестнадцать": 16, "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19,
+    "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60,
+    "семьдесят": 70, "восемьдесят": 80, "девяносто": 90, "сто": 100, "двести": 200,
+    "триста": 300, "четыреста": 400, "пятьсот": 500, "шестьсот": 600, "семьсот": 700,
+    "восемьсот": 800, "девятьсот": 900, "полторы": Decimal("1.5"),
+}
+THOUSANDS = {"тысяча", "тысячу", "тысячи", "тысяч"}
+WORD_MONEY = re.compile(
+    r"\b(?P<amount>(?:минус\s+)?(?:(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS))
+    + rf")\s+){{1,6}})(?P<currency>{CURRENCY})"
+)
+
+
+def word_value(text):
+    sign = -1 if text.startswith("минус ") else 1
+    total = group = 0
+    previous = 1000
+    for token in text.removeprefix("минус ").split():
+        if token in THOUSANDS:
+            if total:
+                raise ValueError("Повторяющийся разряд суммы.")
+            total, group, previous = (group or 1) * 1000, 0, 1000
+        else:
+            value = AMOUNT_WORDS[token]
+            scale = 100 if value >= 100 else 10 if value >= 10 else 1
+            if scale >= previous or (10 <= group % 100 < 20):
+                raise ValueError("Неоднозначная сумма словами.")
+            group, previous = group + value, scale
+    return sign * (total + group)
+
+
+def extract_money(text, payment_slots):
+    text = re.sub(r"\bминус\s+(?=\d)", "-", text)
+    text = re.sub(r"([$€])\s*(\d+(?:[,.]\d{1,2})?)",
+                  lambda m: m[2] + (" usd" if m[1] == "$" else " eur"), text)
+    text = text.replace("$", " usd").replace("€", " eur")
+    amounts = sorted((*AMOUNT_WITH_CURRENCY.finditer(text), *WORD_MONEY.finditer(text)),
+                     key=lambda match: match.start())
+    if len(amounts) > 1:
+        raise ValueError("Укажите одну сумму.")
+    monet = amounts[0] if amounts else AMOUNT_WITH_MARKER.search(text)
+    if not monet and payment_slots:
+        monet = re.search(rf"(?<![\w.,-])(?P<amount>{AMOUNT})(?![\w.,-])", UNP.sub(lambda m: " "*len(m[0]), text))
+    if not monet:
+        if re.search(rf"\bсумм[ауеы]\s*[:=]?\s*-?\d|\d\s*{CURRENCY}", text):
+            raise ValueError("Укажите сумму с точностью до двух знаков после запятой.")
+        only_currency = re.fullmatch(rf"(?:только\s+)?(?:в\s+)?({CURRENCY})(?:\s+сша)?", text.strip(" ?!."))
+        currency = DEMO_CURRENCIES[only_currency[1].split()[-1]] if only_currency else None
+        return None, currency, "" if currency else text
+    raw_amount = monet["amount"]
+    value = (Decimal(re.sub(r"\s+", "", raw_amount).replace(",", "."))
+             if raw_amount.lstrip("-")[0].isdecimal() else word_value(raw_amount))
+    if value <= 0 or value >= Decimal("1000000000000"):
+        raise ValueError("Укажите положительную сумму меньше триллиона, например 1 250,00 BYN.")
+    suffix = monet.groupdict().get("currency")
+    currency = DEMO_CURRENCIES[suffix.split()[-1]] if suffix else None
+    return int(value * 100), currency, text[:monet.start()] + " " + text[monet.end():]
 
 
 def forecast_period_reply(message):
@@ -203,7 +280,7 @@ def extract_period(text, today):
     return None
 
 
-def parse_message(message, classifier, today=None):
+def parse_message(message, classifier, today=None, payment_slots=False):
     text = normalize(message).strip(" .!")
     exact = {"да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM, "подтверждаю": Intent.CONFIRM,
              "нет": Intent.CANCEL, "отмена": Intent.CANCEL, "отмени": Intent.CANCEL}
@@ -214,33 +291,61 @@ def parse_message(message, classifier, today=None):
 
     # A correction such as «не повторяй, а покажи…» supersedes the first clause.
     corrected = re.split(r"[,;]\s*(?:а\s+|лучше\s+|вместо\s+этого\s+)", text, maxsplit=1)
-    if len(corrected) == 2 and (FORECAST.search(corrected[1]) or
+    if len(corrected) == 2 and (FORECAST.search(corrected[1]) or NEW_ACTION.search(corrected[1]) or
                                any(lexical_cue(w) for w in WORD.findall(corrected[1])[:3])):
         text = corrected[1]
+    if EARLIER.fullmatch(text.strip("?")):
+        return Command(Intent.CLARIFY, explicit=True)
+    sequence = SEQUENCE.search(text.strip("?"))
+    if sequence:
+        text = text[:sequence.start()]
+    selected = bool(SELECTED.search(text))
+    text = SELECTED.sub(" ", text)
     words = WORD.findall(QUOTED.sub(" ", text))
     cues = {cue for word in words if (cue := lexical_cue(word))}
     if not cues and re.match(r"^(?:почему\b|объясн\w*\b|поясн\w*\b|обосну\w*\b|откуда\b)", text):
         return Command(Intent.WHY, explicit=True)
     if re.search(r"\b(?:курс\w*\s+валют|погод\w*|цен\w+\s+акци\w*)\b", text):
         return Command(clarification="Доступны поиск, повтор платежа и прогноз остатка по счёту.")
-    if FORECAST.search(text):
+    finance = re.search(r"\b(?:денег|деньг\w*|средств\w*|баланс\w*|остат\w*|бюджет\w*|"
+                        r"счет\w*|оплат\w*|списан\w*|расход\w*|трат\w*|платеж\w*|кассов\w*)\b", text)
+    if FORECAST.search(text) and (finance or re.fullmatch(r"(?:нужен\s+)?прогноз", text)):
         if Intent.REPEAT in cues or re.search(r"\bне\s+(?:надо|нужен|делай|показывай)", text):
             return Command(clarification="Уточните один запрос. Можно запросить прогноз остатка или повтор платежа.")
         return Command(Intent.FORECAST, explicit=True)
     references = bool(re.search(r"\b(?:этот|эту|его|ее|тот же|ту же|найденн\w*|показанн\w*)\b", text))
     if (any(EDIT.match(w) for w in words)
-            or re.search(r"\b(?:нов\w+\s+(?:платеж|перевод)|с\s+другой\s+суммой|на\s+другую\s+сумму)\b", text)):
+            or re.search(r"\b(?:с\s+другой\s+суммой|на\s+другую\s+сумму)\b", text)
+            or re.match(r"^(?:да|подтверждаю)\s*[,;]", text)):
         return Command(clarification="Доступен повтор исполненного платежа по его реквизитам. Для поиска укажите сумму или период.")
-    if len(cues) > 1 or ("или" in words and (cues or any(PAYMENT.match(word) for word in words))):
+    if len(cues) > 1 or ("или" in words and (cues or NEW_ACTION.search(text)
+                                           or any(PAYMENT.match(word) for word in words))):
         return Command(clarification="Уточните один запрос или одного поставщика.")
+    inferred = Intent(classifier.predict(text))
+    bank_subject = (TRANSFER_OBJECT.search(text) or any(PAYMENT.match(word) for word in words)
+                    or re.search(r"\b(?:баланс\w*|остат\w*|трат\w*|бюджет\w*|унп|byn|usd|eur|евро)\b", text))
+    if not (bank_subject or references or selected):
+        if inferred in (Intent.SEARCH, Intent.FORECAST, Intent.NEW, Intent.REPEAT):
+            inferred = Intent.OTHER
+        if len(words) > 1:
+            cues.clear()
+    if inferred == Intent.CANCEL and not cues and not re.search(r"\b(?:но|однако|или)\b", text):
+        return Command(Intent.CANCEL, explicit=True)
     if "не" in words or any(UNSUPPORTED.match(word) for word in words):
-        return Command(clarification="Доступны поиск, повтор исполненного платежа и объяснение результата.")
+        return Command(clarification=SUPPORT)
+    new_payment = not cues and bool(
+        (NEW_ACTION.search(text) and TRANSFER_OBJECT.search(text))
+        or re.match(r"^(?:заплати|уплати|оплати)\b", text)
+        or re.search(r"\bнов\w+\s+(?:платеж|перевод|оплат)", text)
+    )
 
     # Remove quoted names before parsing amounts, periods and action words.
     quoted = QUOTED.search(text)
     residual = QUOTED.sub(" ", text)
     try:
         period = extract_period(residual, today or datetime.now(ZoneInfo("Europe/Minsk")).date())
+        if period is None and (bare_date := re.fullmatch(rf"\s*({DAY})\s*\??", residual)):
+            period = (bare_date.span(), date_value(bare_date[1]), date_value(bare_date[1]))
     except (ValueError, OverflowError):
         return Command(clarification="Уточните период. Например, «с 18.11.2026 по 20.11.2026».")
     start = end = None
@@ -253,21 +358,11 @@ def parse_message(message, classifier, today=None):
     ) and not re.search(r"\b(?:за|от)\s+\d{9}\b", residual):
         return Command(clarification="Уточните период датами или числом дней.")
 
-    amounts = list(AMOUNT_WITH_CURRENCY.finditer(residual))
-    if len(amounts) > 1:
-        return Command(clarification="Укажите одну сумму для поиска.")
-    monet = amounts[0] if amounts else AMOUNT_WITH_MARKER.search(residual)
-    amount = currency = None
-    if monet:
-        value = Decimal(re.sub(r"\s+", "", monet["amount"]).replace(",", "."))
-        if value <= 0 or value >= Decimal("1000000000000"):
-            return Command(clarification="Укажите положительную сумму меньше триллиона, например 1 250,00 BYN.")
-        amount = int(value * 100)
-        suffix = monet.groupdict().get("currency")
-        currency = DEMO_CURRENCIES[suffix.split()[-1]] if suffix else None
-        residual = residual[:monet.start()] + " " + residual[monet.end():]
-    elif re.search(r"\bсумм[ауеы]\s*[:=]?\s*-?\d", residual):
-        return Command(clarification="Укажите сумму с точностью до двух знаков после запятой.")
+    try:
+        amount, currency, residual = extract_money(residual, payment_slots or new_payment or inferred == Intent.NEW)
+    except ValueError as error:
+        return Command(Intent.NEW if new_payment or payment_slots else Intent.OTHER,
+                       explicit=new_payment, clarification=str(error))
 
     unp = UNP.search(residual)
     if unp:
@@ -281,12 +376,23 @@ def parse_message(message, classifier, today=None):
             and lexical_cue(word) is None
         )
     query = PaymentQuery(supplier or None, amount_minor=amount, currency=currency,
-                         date_from=start.isoformat() if start else None, date_to=end.isoformat() if end else None)
+                         date_from=start.isoformat() if start else None, date_to=end.isoformat() if end else None,
+                         repeat_after=True if sequence else None, selected_only=True if selected else None)
     if cues:
-        return Command(next(iter(cues)), query, references, explicit=True)
-    intent = Intent(classifier.predict(text))
-    if intent == Intent.WHY:
+        intent = next(iter(cues))
+        if intent == Intent.REPEAT and amount is not None:
+            return Command(clarification="Повтор сохраняет исходную сумму. Чтобы искать по сумме, укажите, что нужен поиск.")
+        if sequence and intent != Intent.SEARCH:
+            return Command(clarification="Сначала уточните, какой платёж нужно найти.")
+        return Command(intent, query, references, explicit=True)
+    if new_payment:
+        return Command(Intent.NEW, query, explicit=True)
+    if inferred == Intent.NEW and NEW_ACTION.search(text):
+        return Command(Intent.NEW, query, explicit=True)
+    if inferred == Intent.REPEAT and amount is not None:
+        return Command(clarification="Для повтора нужна исходная сумма. Изменение суммы в повторе недоступно.")
+    if inferred == Intent.WHY:
         # Keep names such as «Причина» eligible as supplier replies in an active dialog.
         explicit = bool(re.search(r"\b(?:почему|объясн\w*|поясн\w*|обосну\w*|откуда)\b", text))
-        return Command(intent, query, explicit=explicit)
-    return Command(intent, query, references)
+        return Command(inferred, query, explicit=explicit)
+    return Command(inferred, query, references)

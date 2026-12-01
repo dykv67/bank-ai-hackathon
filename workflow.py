@@ -37,7 +37,7 @@ def initialize():
         if "bank_status_id" not in {row["name"] for row in db.execute("PRAGMA table_info(events)")}:
             db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
         session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-        for column in ("query", "last_document_id", "forecast_result"):
+        for column in ("query", "last_document_id", "forecast_result", "forecast_attempt"):
             if column not in session_columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
 
@@ -59,7 +59,8 @@ def conversation(request, response):
 
 def invalidate(db, s):
     db.execute("UPDATE drafts SET state='stale' WHERE session_id=? AND state='pending'", (s["id"],))
-    db.execute("""UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL,forecast_result=NULL
+    db.execute("""UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL,forecast_result=NULL,
+                  forecast_attempt=NULL
                   WHERE id=?""", (s["id"],))
 
 

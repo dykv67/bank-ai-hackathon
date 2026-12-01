@@ -147,11 +147,13 @@ async def counterparties(client_id: str, request: Request, name: str = Query(min
         return []
     exact = [r for r in suppliers if query in (normalize_name(r["name"]), r["unp"])]
     if exact:
-        return exact
+        return [{**row, "match": "exact"} for row in exact]
     if query.isdecimal():
         return []
     partial = [r for r in suppliers if query in normalize_name(r["name"])]
-    return partial or [r for r in suppliers if similar_name(query, normalize_name(r["name"]))]
+    if partial:
+        return [{**row, "match": "partial"} for row in partial]
+    return [{**row, "match": "fuzzy"} for row in suppliers if similar_name(query, normalize_name(row["name"]))]
 
 
 @app.get(BASE + "/documents")
@@ -159,13 +161,22 @@ async def documents(client_id: str, request: Request, counterpartyId: str, accou
                     docType: str = PAYMENT_TYPE, statusId: int = EXECUTED_STATUS,
                     limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                     amountMinor: int | None = Query(None, gt=0),
-                    currency: str | None = None, dateFrom: date | None = None, dateTo: date | None = None):
+                    currency: str | None = None, dateFrom: date | None = None, dateTo: date | None = None,
+                    beforeId: str | None = None):
     db = request.app.state.db
     one(db, "SELECT id FROM clients WHERE id=?", client_id)
     sql = """SELECT d.* FROM documents d JOIN accounts a ON a.number=d.payer_account
         WHERE a.client_id=? AND counterparty_id=? AND doc_type=? AND status_id=?
         AND d.direction='out' AND (? IS NULL OR payer_account=?)"""
     params = [client_id, counterpartyId, docType, statusId, accountNumber, accountNumber]
+    if beforeId:
+        cursor = get_doc(db, client_id, beforeId)
+        if (cursor["counterparty_id"] != counterpartyId or cursor["status_id"] != statusId
+                or cursor["doc_type"] != docType or cursor["direction"] != "out"
+                or (accountNumber and cursor["payer_account"] != accountNumber)):
+            raise HTTPException(422, "Операция не соответствует поиску")
+        sql += " AND (COALESCE(executed_at,document_date), id) < (?,?)"
+        params.extend((cursor["executed_at"] or cursor["document_date"], beforeId))
     for clause, value in (("amount_minor=?", amountMinor), ("d.currency=?", currency),
                           ("substr(COALESCE(executed_at,document_date),1,10)>=?", dateFrom),
                           ("substr(COALESCE(executed_at,document_date),1,10)<=?", dateTo)):
