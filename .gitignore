@@ -6,3 +6,6 @@ local-data/
 *.sqlite
 *.sqlite3
 *.log
+
+android/build/
+model/local/
