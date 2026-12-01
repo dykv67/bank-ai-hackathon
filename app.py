@@ -1,4 +1,3 @@
-import re
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -10,6 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from model.intent import load
 from bank_client import Bank, BankError
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
 from workflow import (conversation, decide, initialize, invalidate, make_snapshot,
@@ -22,6 +22,7 @@ ASK_SUPPLIER = "Как называется поставщик? Можно ук�
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    app.state.classifier = load()
     yield
 
 
@@ -84,16 +85,15 @@ class Intent(StrEnum):
 
 def parse_intent(message):
     text = message.casefold().replace("ё", "е").strip(" .!?")
-    choices = {"почему": Intent.WHY, "да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM,
+    choices = {"да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM,
                "подтверждаю": Intent.CONFIRM, "нет": Intent.CANCEL, "отмена": Intent.CANCEL}
     if text in choices:
         return choices[text]
-    words = set(re.findall(r"[^\W_]+", text))
-    if words & {"последний", "последнюю", "последняя"} and words & {
-        "платеж", "оплату", "оплата", "перевод", "операцию",
-    }:
-        return Intent.REPEAT if words & {"повтори", "повторить", "повтор"} else Intent.SEARCH
-    return Intent.OTHER
+    if any(word in text.split() for word in ("не", "или")):
+        return Intent.OTHER
+    return Intent(app.state.classifier.predict(text))
+
+
 
 
 @app.get("/", include_in_schema=False)
@@ -164,6 +164,11 @@ def chat(body: ChatRequest, request: Request, response: Response):
         validate_context(s, body.context)
         bank = Bank(db, s["client_id"], uuid4().hex)
         intent = parse_intent(body.message)
+        starters = {"найди последний платёж поставщику", "повтори последний платёж поставщику"}
+        if ((s["intent"] or s["version"] or body.awaiting_supplier) and
+                body.message.casefold() not in starters and intent in (Intent.SEARCH, Intent.REPEAT)):
+            # A supplier name can contain words learned by the intent model.
+            intent = Intent.OTHER
         if intent == Intent.WHY:
             return {"message": s["explanation"] or "Пока нет результата для объяснения.",
                     "version": s["version"], "awaiting_supplier": bool(s["intent"])}

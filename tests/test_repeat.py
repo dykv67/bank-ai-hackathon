@@ -85,6 +85,13 @@ class RepeatPaymentTest(unittest.TestCase):
         self.assertEqual(self.count_writes(), self.baseline)
         return preview["version"]
 
+    def test_unseen_free_request_uses_mock_history(self):
+        # This phrase is absent from the model's training, calibration and evaluation sets.
+        self.assertTrue(self.chat("Прошу повторно оплатить поставщику по прошлому переводу")["awaiting_supplier"])
+        preview = self.chat("Север Снаб")["preview"]
+        self.assertEqual(preview["source_id"], "DEMO-PAY-002")
+        self.assertEqual(self.count_writes(), self.baseline)
+
     def test_wait_cancel_and_confirm_without_preview_do_not_write(self):
         self.assertEqual(self.chat("да")["state"], "stale")
         version = self.preview()
