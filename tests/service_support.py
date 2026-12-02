@@ -12,17 +12,39 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = """
+import importlib
 import socket
 import sys
+import traceback
 from pathlib import Path
 from threading import Thread
 
 import uvicorn
 
+module = sys.argv[1]
+try:
+    application = importlib.import_module(module).app
+except Exception as error:
+    print(f"{module} import {type(error).__name__}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+async def diagnosed(scope, receive, send):
+    try:
+        await application(scope, receive, send)
+    except Exception as error:
+        # Never output exception messages, request metadata, source lines or locals.
+        frames = traceback.extract_tb(error.__traceback__)
+        location = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+                              for frame in frames[-12:])
+        code = getattr(error, "sqlite_errorcode", None) or getattr(error, "winerror", None)
+        print(f"{module} {scope['type']} {type(error).__name__} code={code} {location}",
+              file=sys.stderr, flush=True)
+        raise
+
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     Path(sys.argv[2]).write_text(str(sock.getsockname()[1]), encoding="ascii")
-    config = uvicorn.Config(sys.argv[1] + ":app", access_log=False, proxy_headers=False)
+    config = uvicorn.Config(diagnosed, access_log=False, proxy_headers=False, log_level="critical")
     server = uvicorn.Server(config)
 
     def request_shutdown():
@@ -36,9 +58,20 @@ with socket.socket() as sock:
 
 def start_service(module, folder, env, cleanup):
     port_file = folder / (module + ".port")
-    process = subprocess.Popen([sys.executable, "-B", "-c", SERVER, module, str(port_file)],
-                               env=env, cwd=ROOT, stdin=subprocess.PIPE,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    diagnostics = env.get("BANK_TEST_DIAGNOSTICS")
+    if diagnostics:
+        log_dir = Path(diagnostics)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        # Named independently so parallel test invocations cannot truncate diagnostics.
+        with tempfile.NamedTemporaryFile(prefix=module + "-", suffix=".log",
+                                         dir=log_dir, delete=False) as log:
+            process = subprocess.Popen([sys.executable, "-B", "-c", SERVER, module, str(port_file)],
+                                       env=env, cwd=ROOT, stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=log)
+    else:
+        process = subprocess.Popen([sys.executable, "-B", "-c", SERVER, module, str(port_file)],
+                                   env=env, cwd=ROOT, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def stop():
         # EOF requests graceful shutdown and closes the mock's SQLite connection.
