@@ -78,6 +78,12 @@ class BusinessTest(DemoServices, unittest.TestCase):
         added = chat("Добавь 300 рублей поступлений через неделю")["analysis"]
         self.assertEqual([event["amount_minor"] for event in added["events"]], [20000, 30000])
         self.assertIsNone(chat("Удали событие")["analysis"])
+        question = chat("Добавь 500 рублей поступлений")
+        self.assertIn("На какой день", question["message"])
+        pending = chat("Через две недели")["analysis"]
+        self.assertEqual(pending["events"][2]["amount_minor"], 50000)
+        self.assertEqual(date.fromisoformat(pending["events"][2]["date"]), minsk_today() + timedelta(days=14))
+        self.assertEqual(len(chat("Убери последнее поступление")["analysis"]["events"]), 2)
         moved = chat("Перенеси второе событие на три дня позже")["analysis"]
         self.assertEqual(date.fromisoformat(moved["events"][1]["date"]), minsk_today() + timedelta(days=10))
         self.assertEqual(chat("Сохрани сценарий как вложения")["analysis"]["comparison"][0]["title"], "вложения")

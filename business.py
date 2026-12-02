@@ -8,7 +8,7 @@ import re
 from forecast import MAX_HORIZON, analyze, history
 from model.business_intent import NEGATION, OFF_TOPIC, interpret
 from model.requests import (AMOUNT_WORDS, DAY, NAMED_DATE, RELATIVE_DAYS, THOUSANDS, WEEKDAY, extract_money,
-                            extract_period, forecast_horizon, normalize, word_value)
+                            extract_period, forecast_horizon, forecast_period_reply, normalize, word_value)
 
 SPELLED_MONEY = re.compile(r"\b(?:минус\s+)?(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS))
                            + r")(?:\s+(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS)) + r"))*\b")
@@ -31,8 +31,9 @@ def intent(text, previous, *, learned=True):
         return "what_if"
     if learned and (SCENARIO_ACTION.match(text) or MOVE_REGULAR.match(text)):
         return "what_if"
-    if previous == "what_if" and re.match(
-            r"^(?:нет[, ]+|давай |добав|убер|удал|замен|перенес|измени|поменяй|увелич|уменьш)", text):
+    if previous == "what_if" and (
+            forecast_period_reply(text) or re.match(
+                r"^(?:нет[, ]+(?:давай|лучше)|давай |добав|убер|удал|замен|перенес|измени|поменяй|увелич|уменьш)", text)):
         return "what_if"
     return interpret(text) if learned else None
 
@@ -197,6 +198,12 @@ def event_timing(text):
             or re.search(rf"\b(?:{DAY}|сегодня|завтра|послезавтра)\b", text))
 
 
+class MissingScenarioDate(ValueError):
+    def __init__(self, event):
+        super().__init__("На какой день поставить это гипотетическое событие? Например, «через неделю».")
+        self.event = event
+
+
 def scenario_event(message, account, existing):
     text = normalize(message).strip(" .?!")
     events = list(existing)
@@ -208,6 +215,10 @@ def scenario_event(message, account, existing):
     editing = bool(events) and re.match(
         r"^(?:нет\b|давай\b|убер|удал|замен|перенес|измени|поменяй|увелич|уменьш)", text)
     index, text = event_target(text, len(events)) if editing else (None, text)
+    if editing and (match := re.search(r"\bпоследн\w*\s+(событи|поступлени|расход)", text)):
+        direction = {"поступлени": "in", "расход": "out"}.get(match[1])
+        index = next((i for i in reversed(range(len(events)))
+                      if direction is None or events[i]["direction"] == direction), None)
     if editing and index is None:
         raise ValueError("Укажите номер события, например «удали событие № 2».")
     if re.match(r"^(?:убер|удал)", text):
@@ -233,6 +244,9 @@ def scenario_event(message, account, existing):
         if not prior:
             raise ValueError("Укажите сумму гипотетического поступления или расхода.")
         amount = prior["amount_minor"]
+    direction = ("in" if re.search(r"\b(?:поступ|пополн|получ)\w*", text)
+                 else prior["direction"] if prior and not re.search(r"\b(?:куп|расход|потра)\w*", text)
+                 else "out")
     if shift and (relative := RELATIVE_DAYS.fullmatch(shift[1])):
         base = date.fromisoformat(prior["date"])
         delta = forecast_horizon(relative[0], base) - base
@@ -242,12 +256,9 @@ def scenario_event(message, account, existing):
     elif prior:
         day = date.fromisoformat(prior["date"])
     else:
-        raise ValueError("Укажите дату гипотетического события, например «завтра».")
+        raise MissingScenarioDate({"amount_minor": amount, "direction": direction})
     if not 0 <= (day - today).days <= MAX_HORIZON:
         raise ValueError("Выберите дату в пределах года начиная с сегодняшнего дня.")
-    direction = ("in" if re.search(r"\b(?:поступ|пополн|получ)\w*", text)
-                 else prior["direction"] if prior and not re.search(r"\b(?:куп|расход|потра)\w*", text)
-                 else "out")
     item = {"date": day.isoformat(), "amount_minor": amount, "direction": direction}
     if index is not None:
         events[index] = item
@@ -291,8 +302,24 @@ def scenario(message, account, rows, beginning, state, calendar=None):
         variants[title] = events
     elif MOVE_REGULAR.match(text):
         events = move_regular(text, account, rows, beginning, events, calendar)
+    elif forecast_period_reply(text):
+        today = date.fromisoformat(account["as_of"])
+        when = forecast_horizon(text, today)
+        if not 0 <= (when - today).days <= MAX_HORIZON:
+            raise ValueError("Выберите дату в пределах года начиная с сегодняшнего дня.")
+        if draft := state.get("draft"):
+            if len(events) >= 20:
+                raise ValueError("Сценарий уже содержит двадцать событий.")
+            events = [*events, {**draft, "date": when.isoformat()}]
+        elif len(events) == 1 and not events[0].get("source_date"):
+            events = [{**events[0], "date": when.isoformat()}]
+        else:
+            raise ValueError("Укажите номер события для изменения даты.")
     else:
-        events = scenario_event(text, account, events)
+        try:
+            events = scenario_event(text, account, events)
+        except MissingScenarioDate as pending:
+            return {**state, "draft": pending.event}, None
     horizon = max((value for plan in [events, *variants.values()] for event in plan
                    for value in (event["date"], event.get("source_date", event["date"]))), default=None)
     projection = what_if(rows, account, beginning, events, horizon=horizon)

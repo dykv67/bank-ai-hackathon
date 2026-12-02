@@ -19,8 +19,8 @@ if [[ "${FORMA_TEST_APK:-0}" == 1 ]]; then
     manifest="$work/AndroidManifest.xml"
     sed -e 's/package="by.vadarod.demobank"/package="by.vadarod.demobank.v120test"/' \
         -e 's/android:name=".BankActivity"/android:name="by.vadarod.demobank.BankActivity"/' \
-        -e 's/android:versionName="1.2.0"/android:versionName="1.2.0-test"/' AndroidManifest.xml > "$manifest"
-    apk=Forma-v1.2.0-test.apk
+        -e 's/android:versionName="1.2.1"/android:versionName="1.2.1-test"/' AndroidManifest.xml > "$manifest"
+    apk=Forma-v1.2.1-test.apk
     key="$PWD/build/v120-test.p12"
 fi
 "$bt/aapt" package -f -M "$manifest" -S res -A ../static -I "$platform" -F "$work/base.apk"

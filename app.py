@@ -737,7 +737,10 @@ def resolve_business(db, session, bank, scenario, message):
         else:
             calendar = business.autopilot(rows, account, beginning, calendar_request) if calendar_request else None
             state, result = business.scenario(message, account, rows, beginning, state, calendar)
-            if result["scenario_minor"] is None:
+            if result is None:
+                answer = "На какой день поставить это гипотетическое событие? Например, «через неделю»."
+                audit.settle("needs_clarification", "missing_date", answer)
+            elif result["scenario_minor"] is None:
                 answer = "Сценарий сохранён. Истории пока недостаточно для численного сравнения."
             else:
                 change = result["difference_minor"]
@@ -747,12 +750,13 @@ def resolve_business(db, session, bank, scenario, message):
                              if change else "Остатки базового прогноза и сценария совпадают."))
         audit.facts.update(account=session["account"], currency=account["currency"],
                            balance_minor=account["balance_minor"])
-        if scenario == "what_if" and result["scenario_minor"] is not None:
+        if scenario == "what_if" and result and result["scenario_minor"] is not None:
             audit.summary = (f"Источники — баланс и исполненная история выбранного счёта. "
                              f"К базовому прогнозу добавлены гипотетические поступления "
                              f"({result['incoming_minor']} в минорных единицах) и вычтены гипотетические расходы "
                              f"({result['outgoing_minor']} в минорных единицах).")
-        audit.check("business_calculation")
+        if result:
+            audit.check("business_calculation")
     except BankError:
         answer = "Не удалось получить баланс или историю выбранного счёта. Повторите расчёт позже."
         audit.settle("error", "api_error")

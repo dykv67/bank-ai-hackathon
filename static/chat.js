@@ -739,7 +739,7 @@ async function send(message, version = activeVersion, recheck = false, draft = n
         pending.replaceWith(response);
         scheduleChatScroll(forecastCard || (keyboardOpen && previewCard));
         animateChat(incoming);
-        speakReply(reply.message);
+        speakReply(speechSummary(reply));
         if (decisionRequest || recheck || reply.state || reply.document_id) {
             invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
@@ -1200,6 +1200,18 @@ function russianVoice() {
     if (!("speechSynthesis" in window)) return null;
     return window.speechSynthesis.getVoices()
         .find(voice => voice.localService && /^ru([-_]|$)/i.test(voice.lang || "")) || null;
+}
+
+function speechSummary(reply) {
+    if (reply.preview) return "Превью платежа готово. Для продолжения потребуется отдельное подтверждение.";
+    if (reply.document_id) {
+        const bankStatus = reply.explanation?.steps?.findLast?.(step => step.bank_status)?.bank_status;
+        return bankStatus ? "Статус платежа: " + bankStatus : "Результат платежа доступен на экране.";
+    }
+    if (reply.explanation_details) return "Подробности результата доступны на экране.";
+    if (reply.payment) return "Исполненный платёж найден. Сумма " + money(reply.payment.amount_minor, reply.payment.currency) + ".";
+    if (reply.analysis) return "Расчёт готов. Подробности доступны на экране.";
+    return reply.message;
 }
 
 function speakReply(text) {
