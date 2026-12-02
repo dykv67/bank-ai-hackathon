@@ -290,3 +290,25 @@ td small { display: block; color: var(--muted); }
     .dashboard > section + section { margin-top: .6rem; }
     .decision button + button { margin-left: .4rem; }
 }
+
+.explanation {
+    align-self: flex-start;
+    width: min(100%, 34rem);
+    padding: .65rem .8rem;
+    border: 1px solid #d5e0df;
+    border-radius: .65rem;
+    background: #f7faf9;
+    font-size: .9rem;
+    overflow-wrap: anywhere;
+}
+.explanation summary { cursor: pointer; font-weight: 650; }
+.explanation-heading { font-weight: 650; }
+.explanation p { margin: .55rem 0; }
+.explanation dl { margin: .6rem 0; }
+.explanation dt { color: #355a59; }
+.explanation dd { margin: 0 0 .45rem; }
+.explanation ol { padding-left: 1.4rem; }
+.explanation li { margin-bottom: .55rem; }
+.explanation small { display: block; color: #355a59; }
+.explanation li[data-state="error"] small,
+.explanation li[data-state="blocked"] small { color: #8c2824; }
