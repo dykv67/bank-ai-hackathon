@@ -61,6 +61,7 @@ public final class BankActivity extends Activity {
     private boolean clearHistory;
     private SpeechRecognizer speech;
     private boolean voiceRequested;
+    private int voiceAttempt;
     private PermissionRequest pendingWebMic;
     private TextToSpeech tts;
     private boolean ttsReady;
@@ -292,8 +293,13 @@ public final class BankActivity extends Activity {
             return localSpeechAvailable();
         }
 
-        @JavascriptInterface public void start() {
-            runOnUiThread(() -> { voiceRequested = true; startVoice(); });
+        @JavascriptInterface public void start(int attempt) {
+            runOnUiThread(() -> {
+                cancelVoice();
+                voiceAttempt = attempt;
+                voiceRequested = true;
+                startVoice();
+            });
         }
 
         @JavascriptInterface public void stop() {
@@ -310,14 +316,20 @@ public final class BankActivity extends Activity {
 
         @JavascriptInterface public void stopSpeaking() {
             runOnUiThread(() -> {
+                pendingSpeech = null;
                 if (tts != null) tts.stop();
             });
         }
     }
 
     private final class VoiceListener implements RecognitionListener {
+        private final int attempt;
+
+        VoiceListener(int attempt) {
+            this.attempt = attempt;
+        }
         @Override public void onReadyForSpeech(Bundle params) {
-            emitVoice("start", null);
+            emitVoice(attempt, "start", null);
         }
 
         @Override public void onBeginningOfSpeech() {}
@@ -329,16 +341,16 @@ public final class BankActivity extends Activity {
         @Override public void onEndOfSpeech() {}
 
         @Override public void onError(int error) {
-            emitVoice("error", voiceErrorCode(error));
+            emitVoice(attempt, "error", voiceErrorCode(error));
         }
 
         @Override public void onResults(Bundle results) {
-            emitVoice("result", bestMatch(results));
+            emitVoice(attempt, "result", bestMatch(results));
         }
 
         @Override public void onPartialResults(Bundle partialResults) {
             String text = bestMatch(partialResults);
-            if (text != null) emitVoice("partial", text);
+            if (text != null) emitVoice(attempt, "partial", text);
         }
 
         @Override public void onEvent(int eventType, Bundle params) {}
@@ -365,14 +377,18 @@ public final class BankActivity extends Activity {
         }
     }
 
-    private void emitVoice(String type, String value) {
+    private void emitVoice(int attempt, String type, String value) {
         try {
             JSONObject event = new JSONObject();
             event.put("type", type);
+            event.put("attempt", attempt);
             if ("error".equals(type)) event.put("code", value == null ? "unavailable" : value);
             else if (value != null) event.put("text", value);
             final String script = "window.formaVoiceEvent && window.formaVoiceEvent(" + event + ");";
-            runOnUiThread(() -> web.evaluateJavascript(script, null));
+            runOnUiThread(() -> {
+                if (voiceRequested && attempt == voiceAttempt && shellIsActive())
+                    web.evaluateJavascript(script, null);
+            });
         } catch (Exception ignored) {
             // A failed voice event must not stop the WebView.
         }
@@ -381,7 +397,7 @@ public final class BankActivity extends Activity {
     private void startVoice() {
         if (!voiceRequested || !shellIsActive() || !localSpeechAvailable()
                 || !"assistant".equals(Uri.parse(web.getUrl()).getFragment())) {
-            emitVoice("error", "unavailable");
+            emitVoice(voiceAttempt, "error", "unavailable");
             return;
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -391,7 +407,7 @@ public final class BankActivity extends Activity {
         }
         if (speech == null) {
             speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
-            speech.setRecognitionListener(new VoiceListener());
+            speech.setRecognitionListener(new VoiceListener(voiceAttempt));
         }
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -402,7 +418,7 @@ public final class BankActivity extends Activity {
         try {
             speech.startListening(intent);
         } catch (RuntimeException error) {
-            emitVoice("error", "busy");
+            emitVoice(voiceAttempt, "error", "busy");
         }
     }
 
@@ -417,6 +433,7 @@ public final class BankActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         cancelVoice();
+        pendingSpeech = null;
         if (tts != null) tts.stop();
     }
 
@@ -454,7 +471,7 @@ public final class BankActivity extends Activity {
         }
         if (requestCode != MIC_REQUEST) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startVoice();
-        else emitVoice("error", "not-allowed");
+        else emitVoice(voiceAttempt, "error", "not-allowed");
     }
 
     private int dp(int value) {

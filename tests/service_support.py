@@ -106,6 +106,7 @@ class DemoServices:
         env = dict(os.environ, BANK_DEMO_DIR=temp.name,
                    MOCK_SIGN_RESULT=getattr(cls, "sign_result", "accepted"))
         env["MOCK_API_URL"] = start_service("mock_api", cls.folder, env, cls.addClassCleanup)
+        cls.service_env = env
         cls.url = start_service("app", cls.folder, env, cls.addClassCleanup)
 
 

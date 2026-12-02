@@ -41,6 +41,7 @@ const VOICE_SAMPLE_RATE = 16000;
 let listenActive = false;
 let voiceStarting = false;
 let voiceCancelled = false;
+let voiceAttempt = 0, voiceFetch;
 let voiceFinal = "";
 let voiceDraftBefore = "";
 let voiceTimer = 0;
@@ -178,12 +179,16 @@ function messageNode(text, role) {
     return element("p", text, "message " + role);
 }
 
-function paymentCard(supplier, minor, currency, fields) {
-    const card = element("article", null, "payment");
+function fieldsList(fields) {
     const details = element("dl");
     for (const [label, value] of fields) details.append(element("dt", label), element("dd", value));
+    return details;
+}
+
+function paymentCard(supplier, minor, currency, fields) {
+    const card = element("article", null, "payment");
     card.append(element("p", money(minor, currency),
-        minor < 0 ? "amount negative" : "amount"), element("h2", supplier), details);
+        minor < 0 ? "amount negative" : "amount"), element("h2", supplier), fieldsList(fields));
     return card;
 }
 
@@ -334,7 +339,8 @@ function showForecast(result, openDetails) {
         ["Ожидаемые расходы", format(result.expected_minor)],
         ["Оценка остатка", format(result.remaining_minor)],
     ]);
-    card.classList.add("forecast-card");
+    card.classList.add("forecast-card", "projection");
+    card.dataset.current = "";
     const assessment = element("p", result.deficit_date ? "Возможный дефицит с " + date(result.deficit_date) : status[result.status], "forecast-assessment");
     if (result.status === "deficit") assessment.classList.add("negative");
     card.insertBefore(assessment, card.querySelector("dl"));
@@ -386,6 +392,13 @@ function showForecast(result, openDetails) {
     return card;
 }
 
+function markProjectionsStale() {
+    conversation.querySelectorAll(".projection[data-current]").forEach(card => {
+        delete card.dataset.current;
+        card.append(element("p", "Данные могли измениться. Запросите пересчёт."));
+    });
+}
+
 function businessCard(result) {
     const format = value => money(value, result.currency);
     const period = result.period_from ? date(result.period_from) + " — " + date(result.period_to) :
@@ -401,6 +414,16 @@ function businessCard(result) {
             ["Изменение поступлений", result.incoming_minor_change_pct == null ? "—" : result.incoming_minor_change_pct + "%"],
             ["Изменение расходов", result.outgoing_minor_change_pct == null ? "—" : result.outgoing_minor_change_pct + "%"],
         ]);
+        if (result.largest_category) {
+            const item = result.largest_category;
+            card.append(element("p", "Крупнейшая статья · " + item.name + " · " +
+                format(item.amount_minor) + " (" + item.share_percent + "% списаний)"));
+        }
+        if (result.largest_change) {
+            const item = result.largest_change;
+            card.append(element("p", "Наибольшее изменение · " + item.name + " · " + format(item.difference_minor)));
+        }
+        for (const note of result.observations || []) card.append(element("p", note));
         if (Object.keys(result.factors).length) {
             const criteria = element("details");
             const list = element("ul");
@@ -423,9 +446,9 @@ function businessCard(result) {
             ["Оценка остатка", format(result.remaining_minor)], ["Возможный дефицит", date(result.deficit_date)],
         ]);
         const list = element("ol", null, "planning-events");
-        for (const event of result.events) {
+        for (const [index, event] of result.events.entries()) {
             const row = element("li");
-            row.append(element("strong", date(event.date) + " · " + format(event.amount_minor)),
+            row.append(element("strong", "№ " + (index + 1) + " · " + date(event.date) + " · " + format(event.amount_minor)),
                 element("p", event.supplier + " · " + event.category));
             list.append(row);
         }
@@ -433,7 +456,7 @@ function businessCard(result) {
         if (result.events.length) {
             const prepare = element("button", "Подготовить ближайшую оплату", "secondary");
             prepare.onclick = () => send(prepare.textContent);
-            card.append(prepare);
+            card.append(prepare, element("p", "Для выбора укажите номер события и сумму: по истории или по прогнозу."));
         }
     } else {
         card = paymentCard("Что, если?", result.scenario_minor, result.currency, [
@@ -441,15 +464,31 @@ function businessCard(result) {
             ["Изменение", format(result.difference_minor)], ["Минимум", format(result.minimum_minor)],
             ["Первый дефицит", date(result.deficit_date)],
         ]);
-        const events = element("ul", null, "planning-events");
-        for (const event of result.events) {
-            events.append(element("li", date(event.date) + " · " +
+        const events = element("ol", null, "planning-events");
+        for (const [index, event] of result.events.entries()) {
+            const shift = event.source_date ? date(event.source_date) + " → " : "";
+            events.append(element("li", "№ " + (index + 1) + " · " + shift + date(event.date) + " · " +
                 (event.direction === "in" ? "+ " : "− ") + format(event.amount_minor)));
+        }
+        if (result.comparison?.length) {
+            const comparison = element("details");
+            comparison.append(element("summary", "Сохранённые варианты"));
+            for (const item of result.comparison) {
+                comparison.append(element("strong", item.title));
+                if (item.stale) comparison.append(element("p", "Срок или источник изменился. Обновите события."));
+                else comparison.append(fieldsList([
+                    ["Конечный остаток", format(item.scenario_minor)], ["Минимум", format(item.minimum_minor)],
+                    ["Первый дефицит", date(item.deficit_date)], ["Дней дефицита", item.deficit_days ?? "—"],
+                    ["Разница к базовому прогнозу", format(item.difference_minor)],
+                ]));
+            }
+            card.append(comparison);
         }
         if (result.points && result.points.length > 1) card.append(forecastChart(result.points, format, true));
         card.append(events, element("p", "Суммы сценария гипотетические. Данные в банке не меняются."));
     }
-    card.classList.add("business-card");
+    card.classList.add("business-card", "projection");
+    card.dataset.current = "";
     return card;
 }
 
@@ -705,7 +744,10 @@ async function send(message, version = activeVersion, recheck = false, draft = n
             invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
         }
-        if (reply.document_id) await refreshBalance();
+        if (reply.document_id || reply.state === "uncertain") {
+            markProjectionsStale();
+            await refreshBalance();
+        }
         if (decisionUncertain && recheck) decisionUncertain = false;
         notice();
     } catch (error) {
@@ -717,6 +759,8 @@ async function send(message, version = activeVersion, recheck = false, draft = n
             api("/api/notifications").then(({notification}) => {
                 if (!notification && challenge === issued) {
                     $("#notification-dot").hidden = true;
+                    challenge = {...issued, expires: 0};
+                    codeControls();
                     if (window.FormaNotifications) window.FormaNotifications.clear();
                 }
             }).catch(() => {});
@@ -725,6 +769,7 @@ async function send(message, version = activeVersion, recheck = false, draft = n
         let failure;
         if (decisionRequest) {
             decisionUncertain = true;
+            markProjectionsStale();
             $("#review-status").hidden = false;
             clearPreview("Ответ сервера не получен");
             invalidateOperations(true);
@@ -1193,12 +1238,18 @@ function recorderType() {
         .find(type => MediaRecorder.isTypeSupported(type)) || "";
 }
 
-async function prepareMicrophone() {
+async function prepareMicrophone(attempt) {
     if (onDeviceVoice) return true;
     if (!recordingSupported) return true;
     try {
-        voiceStream = await navigator.mediaDevices.getUserMedia({audio: true});
+        const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+        if (attempt !== voiceAttempt || document.hidden) {
+            stream.getTracks().forEach(track => track.stop());
+            return false;
+        }
+        voiceStream = stream;
     } catch (error) {
+        if (attempt !== voiceAttempt) return false;
         const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
         voiceMessage(denied ? "Разрешите доступ к микрофону в настройках браузера."
                             : "Микрофон не найден. Проверьте устройство.", true, 7000);
@@ -1208,13 +1259,14 @@ async function prepareMicrophone() {
         const type = recorderType();
         voiceRecorder = new MediaRecorder(voiceStream, type ? {mimeType: type} : undefined);
         voiceChunks = [];
+        const chunks = voiceChunks;
         voiceRecorder.ondataavailable = event => {
-            if (event.data && event.data.size) voiceChunks.push(event.data);
+            if (event.data && event.data.size) chunks.push(event.data);
         };
         voiceRecorder.start(200);
         voiceRecordTimer = setTimeout(() => {
             if (listenActive || voiceStarting) stopRecognition(false);
-        }, 25000);
+        }, 19000);
     } catch (_) {
         voiceRecorder = null;
     }
@@ -1263,7 +1315,7 @@ async function recordingPcm(blob) {
     }
     const length = Math.ceil(decoded.duration * VOICE_SAMPLE_RATE);
     if (!length) return new ArrayBuffer(0);
-    if (length > VOICE_SAMPLE_RATE * 30) throw new Error("too long");
+    if (length > VOICE_SAMPLE_RATE * 20) throw new Error("too long");
     const offline = new OfflineContext(1, length, VOICE_SAMPLE_RATE);
     const source = offline.createBufferSource();
     source.buffer = decoded;
@@ -1281,14 +1333,21 @@ async function recordingPcm(blob) {
 async function fallbackRecognition() {
     if (voiceFallbackBusy) return;
     voiceFallbackBusy = true;
+    const attempt = voiceAttempt;
+    const current = () => attempt === voiceAttempt && !voiceCancelled &&
+        activeSection === "assistant" && !activeVersion && !document.hidden && input.value === voiceDraftBefore;
+    const controller = new AbortController();
+    voiceFetch = controller;
     try {
         const blob = await stopRecording();
+        if (!current()) return;
         if (!blob || blob.size < 1200) {
             voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
             return;
         }
         voiceMessage("Распознаю запись…");
         const pcm = await recordingPcm(blob);
+        if (!current()) return;
         if (pcm.byteLength < 4800) {
             voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
             return;
@@ -1297,14 +1356,17 @@ async function fallbackRecognition() {
             method: "POST",
             headers: {"Content-Type": "application/octet-stream"},
             body: pcm,
+            signal: controller.signal,
         });
+        if (!current()) return;
         if (response.status === 503) {
-            voiceMessage("Локальное распознавание не настроено. Откройте чат в Chrome или приложении Форма.", true, 8000);
+            const error = await response.json();
+            if (current()) voiceMessage(error.detail || "Локальное распознавание пока недоступно.", true, 8000);
             return;
         }
         if (!response.ok) throw new Error("voice");
         const result = await response.json();
-        if (voiceCancelled || activeSection !== "assistant" || activeVersion || document.hidden || input.value !== voiceDraftBefore) return;
+        if (!current()) return;
         const text = voiceDraft(result.text || "");
         if (!text) {
             voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
@@ -1313,8 +1375,9 @@ async function fallbackRecognition() {
         setDraft(text);
         voiceMessage("Проверьте черновик и отправьте его вручную.");
     } catch (_) {
-        voiceMessage("Не удалось распознать запись. Попробуйте ещё раз.", true, 7000);
+        if (current()) voiceMessage("Не удалось распознать запись. Попробуйте ещё раз.", true, 7000);
     } finally {
+        if (voiceFetch === controller) voiceFetch = null;
         voiceFallbackBusy = false;
     }
 }
@@ -1340,6 +1403,8 @@ async function finishRecognition() {
 function stopRecognition(cancelled = false) {
     voiceCancelled = cancelled;
     if (cancelled) {
+        voiceAttempt++;
+        if (voiceFetch) voiceFetch.abort();
         setVoiceListening(false);
         discardRecording();
         if (onDeviceVoice) nativeVoice.cancel();
@@ -1373,9 +1438,10 @@ async function startRecognition() {
     voiceFinal = "";
     voiceDraftBefore = input.value;
     voiceCancelled = false;
+    const attempt = ++voiceAttempt;
     voiceStarting = true;
     voiceMessage("Проверяю микрофон…");
-    if (!(await prepareMicrophone())) {
+    if (!(await prepareMicrophone(attempt))) {
         voiceStarting = false;
         return;
     }
@@ -1388,7 +1454,7 @@ async function startRecognition() {
     setVoiceListening(true);
     voiceStarting = false;
     if (onDeviceVoice) {
-        try { nativeVoice.start(); } catch (_) {
+        try { nativeVoice.start(attempt); } catch (_) {
             setVoiceListening(false);
             voiceMessage("Не удалось запустить локальное распознавание.", true, 5000);
         }
@@ -1398,7 +1464,8 @@ async function startRecognition() {
 }
 
 window.formaVoiceEvent = payload => {
-    if (!listenActive || voiceCancelled || activeSection !== "assistant" || activeVersion || document.hidden) return;
+    if (payload.attempt !== voiceAttempt || !listenActive || voiceCancelled ||
+        activeSection !== "assistant" || activeVersion || document.hidden) return;
     if (payload.type === "result") {
         voiceFinal = String(payload.text || "").trim();
         void finishRecognition();
@@ -1419,7 +1486,19 @@ if (voiceSupport) {
         : "В этой среде доступен текстовый ввод.";
 }
 document.addEventListener("visibilitychange", () => {
-    if (document.hidden && (listenActive || voiceStarting || voiceFallbackBusy)) stopRecognition(true);
+    if (document.hidden) {
+        if (listenActive || voiceStarting || voiceFallbackBusy) stopRecognition(true);
+        stopSpeaking();
+    } else if (challenge && challenge.expires * 1000 > Date.now()) {
+        const issued = challenge;
+        api("/api/notifications").then(({notification}) => {
+            if (!notification && challenge === issued && !codeSubmitting) {
+                challenge = {...issued, expires: 0};
+                codeControls();
+                if (window.FormaNotifications) window.FormaNotifications.clear();
+            }
+        }).catch(() => { /* Keep the browser usable while offline. */ });
+    }
 });
 
 const viewport = window.visualViewport;

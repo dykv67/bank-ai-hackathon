@@ -66,3 +66,77 @@ class BusinessTest(DemoServices, unittest.TestCase):
         self.assertEqual(result["baseline_minor"], 1240000)
         self.assertEqual(result["scenario_minor"], 440000)
         self.assertEqual(result["points"][-1]["date"], result["period_to"])
+
+    def test_scenario_targets_specific_event_and_compares_named_variants(self):
+        client = browser()
+        before = self.writes()
+        def chat(message):
+            return post(self.url, client, message=message)
+
+        initial = chat("Что если потратить 200 рублей завтра?")["analysis"]
+        self.assertEqual(len(initial["events"]), 1)
+        added = chat("Добавь 300 рублей поступлений через неделю")["analysis"]
+        self.assertEqual([event["amount_minor"] for event in added["events"]], [20000, 30000])
+        self.assertIsNone(chat("Удали событие")["analysis"])
+        moved = chat("Перенеси второе событие на три дня позже")["analysis"]
+        self.assertEqual(date.fromisoformat(moved["events"][1]["date"]), minsk_today() + timedelta(days=10))
+        self.assertEqual(chat("Сохрани сценарий как вложения")["analysis"]["comparison"][0]["title"], "вложения")
+        removed = chat("Удали событие № 1")["analysis"]
+        self.assertEqual([event["amount_minor"] for event in removed["events"]], [30000])
+        self.assertEqual(chat("Вернись к базовому прогнозу")["analysis"]["events"], [])
+        self.assertEqual(self.writes(), before)
+        post(self.url, client, path="/api/context", client_id="studio")
+        other = chat("Сравни варианты")["analysis"]
+        self.assertEqual(other["comparison"], [])
+
+    def test_moving_a_calculated_charge_shifts_only_its_date(self):
+        today = date(2026, 12, 1)
+        account = {"as_of": today.isoformat(), "balance_minor": 100000, "title": "Счёт",
+                   "number": "DEMO-BYN-1", "currency": "BYN"}
+        rows = [{"id": f"HISTORY-{n}", "day": today - timedelta(days=7 * n - 2),
+                 "category": "Аренда", "supplier": "Плановая аренда", "counterparty_id": "fixture",
+                 "direction": "out", "amount_minor": 10000} for n in (1, 2, 3)]
+        old = today + timedelta(days=2)
+        new = today + timedelta(days=5)
+        move = {"source_date": old.isoformat(), "date": new.isoformat(), "source_ids": ["HISTORY-1"],
+                "amount_minor": 10000, "direction": "out"}
+        result = what_if(rows, account, date(2025, 12, 1), [move])
+        points = {point["date"]: point["balance_minor"] for point in result["points"]}
+        self.assertEqual(points[old.isoformat()], 100000)
+        self.assertEqual(points[new.isoformat()], 90000)
+        self.assertEqual(result["difference_minor"], 0)
+        with self.assertRaises(ValueError):
+            what_if(rows, account, date(2025, 12, 1), [move, move])
+
+    def test_calendar_requires_choice_when_estimate_differs_from_last_payment(self):
+        today = minsk_today()
+        with closing(sqlite3.connect(self.folder / "bank.sqlite")) as db, db:
+            for index, value in ((1, 24900), (2, 22000), (3, 23250)):
+                day = (today - timedelta(days=7 * index - 1)).isoformat()
+                db.execute("""INSERT INTO documents
+                    (id,status_id,document_date,executed_at,payer_account,counterparty_id,supplier,unp,
+                     recipient_account,amount_minor,currency,purpose,category)
+                    SELECT ?,17041,?,? ,payer_account,counterparty_id,supplier,unp,recipient_account,
+                           ?,currency,'Регулярное обслуживание','Контрольный прогноз'
+                    FROM documents WHERE id='DEMO-PAY-002'""", (f"ESTIMATE-{index}", day, day + "T10:00:00", value))
+        try:
+            client = browser()
+            before = self.writes()
+            calendar = post(self.url, client, message="Автопилот")["analysis"]
+            index, event = next((i, event) for i, event in enumerate(calendar["events"], 1)
+                                if event["category"] == "Контрольный прогноз")
+            self.assertEqual(event["amount_minor"], 23250)
+            blocked = post(self.url, client, message=f"Подготовь оплату события № {index}")
+            self.assertIsNone(blocked["preview"])
+            self.assertIn("249,00", blocked["message"])
+            chosen = post(self.url, client, message=f"По прогнозу событие № {index}")
+            preview = chosen["preview"]
+            self.assertIsNotNone(preview, chosen["message"])
+            self.assertEqual(preview["details"]["amount_minor"], 23250)
+            self.assertEqual(self.writes(), before)
+            result = authorize_payment(self.url, client, preview["version"])
+            self.assertEqual(result["state"], "complete")
+            self.assertEqual(self.writes(), before + 3)
+        finally:
+            with closing(sqlite3.connect(self.folder / "bank.sqlite")) as db, db:
+                db.execute("DELETE FROM documents WHERE id LIKE 'ESTIMATE-%'")

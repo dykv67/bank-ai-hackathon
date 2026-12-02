@@ -11,7 +11,7 @@ if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     for category, cases in (("Test failure", result.failures), ("Test error", result.errors)):
         for test, _ in cases:
-            print(f"::error title={category}::{test.id()}")
+            print(f"::error title={category}::{getattr(test, 'test_case', test).id()}")
     if not result.wasSuccessful() and os.environ.get("BANK_TEST_DIAGNOSTICS"):
         for path in sorted(Path(os.environ["BANK_TEST_DIAGNOSTICS"]).glob("*.log")):
             for line in path.read_text(encoding="utf-8").splitlines()[:3]:

@@ -188,7 +188,7 @@ def check_full_chat(page, url, width, height):
 def check_business_and_voice(page, url):
     page.add_init_script("""window.FormaVoice = {
         available: () => true,
-        start: () => window.formaVoiceEvent({type: "result", text: "Повтори платёж Север Снаб"}),
+        start: attempt => window.formaVoiceEvent({attempt, type: "result", text: "Повтори платёж Север Снаб"}),
         stop: () => {},
         cancel: () => {}
     };""")

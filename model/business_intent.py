@@ -14,7 +14,7 @@ HYPOTHETICAL = re.compile(
 FLOW = re.compile(r"\b(?:остат\w*|баланс\w*|касс\w*|бюджет\w*|расход\w*|поступ\w*|"
                   r"покуп\w*|перевод\w*|оплат\w*|платеж\w*|куп\w*|прогноз\w*|"
                   r"закуп\w*|перевед\w*|потрат\w*|запас\w*|выруч\w*|списан\w*|"
-                  r"руб\w*|byn|usd|eur|евро)\b")
+                  r"обязательств\w*|руб\w*|byn|usd|eur|евро)\b")
 PULSE_SIGNAL = re.compile(r"\b(?:оборот\w*|издерж\w*|стать\w*|сводк\w*|категори\w*|"
                           r"динамик\w*|поток\w*|затрат\w*|итог\w*|бизнес\w*|предприяти\w*)\b")
 CALENDAR_SIGNAL = re.compile(r"\b(?:регуляр\w*|периодическ\w*|повторяющ\w*|обязательств\w*|"
@@ -55,9 +55,9 @@ def interpret(text):
     label = load().predict(text)
     if label == "pulse" and PULSE_SIGNAL.search(text):
         return label
-    if label == "autopilot" and CALENDAR_SIGNAL.search(text) and FUTURE.search(text):
+    if label == "autopilot" and CALENDAR_SIGNAL.search(text) and FUTURE.search(text) and FLOW.search(text):
         return label
     if label == "what_if" and FLOW.search(text) and re.search(
-            r"\b(?:вариант\w*|сценари\w*|возможн\w*|повлия\w*|поменя\w*|измен\w*|последств\w*)\b", text):
+            r"\b(?:вариант\w*|сценари\w*|возможн\w*|повлия\w*|как\s+(?:поменя|измен)\w*|последств\w*)\b", text):
         return label
     return None

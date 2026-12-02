@@ -6,7 +6,7 @@ from contextlib import closing
 from urllib.error import HTTPError
 import unittest
 
-from service_support import DemoServices, payment_authorization, verify_authorization
+from service_support import DemoServices, payment_authorization, start_service, verify_authorization
 from test_stage32 import bank_writes, browser, post
 
 
@@ -116,6 +116,33 @@ class ChallengeLifecycleTest(ConfirmationFixture, unittest.TestCase):
             with closing(sqlite3.connect(self.folder / "assistant.sqlite")) as db, db:
                 db.execute("DROP TRIGGER reject_test_issue")
         payment_authorization(self.url, self.http, self.version)
+        self.assertEqual(bank_writes(self.folder), before)
+
+
+    def test_restart_rejects_old_code_and_enforces_cooldown(self):
+        grant = payment_authorization(self.url, self.http, self.version)
+        before = bank_writes(self.folder)
+        (self.folder / "app.port").unlink()
+        cold = start_service("app", self.folder, self.service_env, self.addCleanup)
+        with self.http.open(cold + "/api/notifications", timeout=10) as response:
+            self.assertIsNone(json.load(response)["notification"])
+        with self.assertRaises(HTTPError) as caught:
+            verify_authorization(cold, self.http, grant)
+        caught.exception.close()
+        self.assertEqual(caught.exception.code, 409)
+        endpoint = "/api/payment-confirmation/request"
+        body = {"context": grant["context"], "version": self.version, "resend": True}
+        with self.assertRaises(HTTPError) as caught:
+            post(cold, self.http, path=endpoint, **body)
+        caught.exception.close()
+        self.assertEqual(caught.exception.code, 409)
+        with closing(sqlite3.connect(self.folder / "assistant.sqlite")) as db, db:
+            stored = db.execute("SELECT digest FROM payment_challenges WHERE version=?", (self.version,)).fetchone()[0]
+            self.assertEqual(len(stored), 64)
+            self.assertNotEqual(stored, grant["code"])
+            db.execute("UPDATE payment_challenges SET issued=0 WHERE version=?", (self.version,))
+        fresh = post(cold, self.http, path=endpoint, **body)
+        self.assertNotEqual(fresh["challenge"], grant["challenge"])
         self.assertEqual(bank_writes(self.folder), before)
 
 

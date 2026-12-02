@@ -47,7 +47,7 @@ def initialize():
             db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
         session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
         for column in ("query", "last_document_id", "forecast_result", "forecast_attempt",
-                       "audit_chain", "last_explanation", "successful_forecast_explanation"):
+                       "audit_chain", "last_explanation", "successful_forecast_explanation", "scenario_state"):
             if column not in session_columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
         if "expires" not in session_columns:
@@ -69,9 +69,9 @@ def maintenance(db):
             (expires<=? OR session_id IN (SELECT id FROM sessions WHERE expires<=?))""", (now, now))
         db.execute("""UPDATE sessions SET intent=NULL,version=NULL,query=NULL,last_document_id=NULL,
             explanation=NULL,forecast_result=NULL,forecast_attempt=NULL,audit_chain=NULL,last_explanation=NULL,
-            successful_forecast_explanation=NULL
+            successful_forecast_explanation=NULL,scenario_state=NULL
             WHERE expires<=? AND (version IS NOT NULL OR intent IS NOT NULL OR last_explanation IS NOT NULL
-                                  OR last_document_id IS NOT NULL)""", (now,))
+                                  OR last_document_id IS NOT NULL OR scenario_state IS NOT NULL)""", (now,))
         # Preserve audit and decisions. Retire only unused, superseded preview payloads.
         db.execute("""UPDATE drafts SET snapshot='{}' WHERE state IN ('expired','stale','suspended')
             AND expires<? AND document_id IS NULL AND result IS NULL AND snapshot!='{}'""", (now - 86400,))
@@ -393,6 +393,10 @@ def decide(db, s, bank, version, confirm, *, authorization=None):
         else:
             revised = make_snapshot(doc, suppliers[0], profile, s["account"], snapshot.get("source_account", s["account"]))
         if planned := snapshot.get("planned"):
+            original = planned.get("source_amount_minor", details["amount_minor"])
+            if revised["details"]["amount_minor"] != original:
+                raise ValueError("Сумма исходного платежа изменилась.")
+            revised["details"]["amount_minor"] = details["amount_minor"]
             if revised != {key: value for key, value in snapshot.items() if key != "planned"}:
                 raise ValueError("Реквизиты планового платежа изменились.")
             if business.recent_candidate_exists(bank, snapshot):
