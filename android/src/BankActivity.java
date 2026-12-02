@@ -233,8 +233,15 @@ public final class BankActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (settingsView != null) closeSettings();
-        else if (web.canGoBack()) web.goBack();
-        else super.onBackPressed();
+        if (settingsView != null) {
+            closeSettings();
+            return;
+        }
+        web.evaluateJavascript("(function(){var sheet=document.querySelector('dialog[open]');"
+                + "if(!sheet)return false;sheet.close();return true;})()", closed -> {
+            if ("true".equals(closed) || isFinishing()) return;
+            if (web.canGoBack()) web.goBack();
+            else super.onBackPressed();
+        });
     }
 }

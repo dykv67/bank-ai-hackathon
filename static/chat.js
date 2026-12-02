@@ -16,6 +16,9 @@ let chatTarget;
 let scrollRequested = false;
 let viewportDirty = false;
 const settings = $("#settings");
+const prompts = $("#prompts");
+const starter = $("#chat-start");
+let composerDirty = false;
 const paymentDecisions = /^(да|подтверждаю|подтвердить в симуляции|нет|отмена|отмени)[.! ]*$/i;
 
 function replaceChildren(node, ...children) {
@@ -113,8 +116,10 @@ function queueChatFrame() {
     chatFrame = requestAnimationFrame(() => {
         chatFrame = 0;
         const resized = viewportDirty && layoutKeyboard();
+        const composerResized = composerDirty && resizeComposer();
+        composerDirty = false;
         viewportDirty = false;
-        if ((scrollRequested || resized) && activeSection === "assistant" && followChat) {
+        if ((scrollRequested || resized || composerResized) && activeSection === "assistant" && followChat) {
             conversation.scrollTop = chatTarget ? chatTarget.offsetTop : conversation.scrollHeight;
         }
         scrollRequested = false;
@@ -142,8 +147,8 @@ function paymentCard(supplier, minor, currency, fields) {
     const card = element("article", null, "payment");
     const details = element("dl");
     for (const [label, value] of fields) details.append(element("dt", label), element("dd", value));
-    card.append(element("h2", supplier), element("p", money(minor, currency),
-        minor < 0 ? "amount negative" : "amount"), details);
+    card.append(element("p", money(minor, currency),
+        minor < 0 ? "amount negative" : "amount"), element("h2", supplier), details);
     return card;
 }
 
@@ -286,11 +291,11 @@ function showForecast(result, openDetails) {
         ["Текущий баланс", format(result.balance_minor)],
         ["Ожидаемые расходы", format(result.expected_minor)],
         ["Оценка остатка", format(result.remaining_minor)],
-        ["Достаточность средств", status[result.status]],
     ]);
-    if (result.deficit_date) {
-        card.append(element("p", "Возможный дефицит с " + date(result.deficit_date)));
-    }
+    card.classList.add("forecast-card");
+    const assessment = element("p", result.deficit_date ? "Возможный дефицит с " + date(result.deficit_date) : status[result.status], "forecast-assessment");
+    if (result.status === "deficit") assessment.classList.add("negative");
+    card.insertBefore(assessment, card.querySelector("dl"));
     if (result.points && result.points.length > 1) card.append(forecastChart(result.points, format));
     const details = element("details");
     details.open = openDetails;
@@ -409,19 +414,21 @@ function resetChat() {
     awaitingSupplier = false;
     decisionUncertain = false;
     followChat = true;
-    input.value = "";
+    setDraft("");
     input.placeholder = "Напишите сообщение";
     const fragment = document.createDocumentFragment();
-    fragment.append(messageNode("Какой платёж найти или повторить? Могу также подготовить новый платёж и рассчитать прогноз.", "assistant"));
+    starter.hidden = false;
+    fragment.append(starter);
     return fragment;
 }
 
-async function send(message, version = activeVersion, recheck = false) {
+async function send(message, version = activeVersion, recheck = false, draft = null) {
     if (busy || !message || !context) return;
     busy = true;
     const decisionRequest = Boolean(version && paymentDecisions.test(message));
     updateControls();
-    input.value = "";
+    if (draft !== null) setDraft("");
+    starter.hidden = true;
     const request = document.createDocumentFragment();
     const pending = messageNode("Обрабатываю запрос…", "assistant");
     pending.classList.add("pending");
@@ -443,10 +450,12 @@ async function send(message, version = activeVersion, recheck = false) {
         response.append(messageNode(reply.message, "assistant"));
         if (reply.payment) {
             const p = reply.payment;
-            response.append(paymentCard(p.supplier, p.amount_minor, p.currency, [
+            const found = paymentCard(p.supplier, p.amount_minor, p.currency, [
                 [p.date_kind === "execution" ? "Дата исполнения" : "Дата документа", date(p.date)],
                 ["Назначение", p.purpose], ["Счёт списания", context.account], ["Источник", p.source + " · " + p.document_id]
-            ]));
+            ]);
+            found.prepend(element("p", "Исполненный платёж", "preview-status"));
+            response.append(found);
         }
         const forecastCard = reply.forecast && showForecast(reply.forecast, reply.forecast_details);
         const previewCard = reply.preview && showPreview(reply.preview);
@@ -476,13 +485,14 @@ async function send(message, version = activeVersion, recheck = false) {
         let failure;
         if (decisionRequest) {
             decisionUncertain = true;
+            $("#review-status").hidden = false;
             clearPreview("Ответ сервера не получен");
             invalidateOperations(true);
             loadVisibleOperations();
             failure = messageNode("Решение могло дойти до сервера. Восстановите соединение и проверьте состояние в «Операциях» или через проверку статуса.", "assistant");
         } else {
             failure = messageNode(error.message, "assistant");
-            if (!recheck) input.value = message;
+            if (draft !== null && !input.value) setDraft(draft);
         }
         failure.classList.add("failure");
         pending.replaceWith(failure);
@@ -497,7 +507,7 @@ async function send(message, version = activeVersion, recheck = false) {
 
 function updateControls() {
     const disabled = !context || busy || connecting;
-    for (const node of document.querySelectorAll("#profile, #account, #switch-account, .composer-send, .example, [data-prompt]")) {
+    for (const node of document.querySelectorAll("#profile, #account, #switch-account, #chat-account, #prompt-menu, .composer-send, .example, [data-prompt]")) {
         node.disabled = disabled;
     }
     if (activePreviewCard) {
@@ -508,7 +518,7 @@ function updateControls() {
 function showContext(data) {
     profile = data.profile;
     context = data.context;
-    $("#review-status").hidden = !data.can_recheck;
+    $("#review-status").hidden = !data.can_recheck && !decisionUncertain;
     profileSelect.value = profile.id;
     replaceChildren(accountSelect, ...profile.accounts.map(a => new Option(a.title + " · " + a.number, a.number)));
     accountSelect.value = context.account;
@@ -518,6 +528,11 @@ function showContext(data) {
     replaceChildren($("#balance"), document.createTextNode(balance + " "), element("small", selected.currency));
     replaceChildren($("#account-caption"), element("strong", selected.title), element("small", context.account));
     const name = profile.name.replace(/^ИП\s+/i, "");
+    $("#home-profile").textContent = profile.name;
+    $("#chat-account-caption").textContent = selected.title + " · " + name;
+    $("#chat-account-currency").textContent = selected.currency;
+    $("#chat-account").setAttribute("aria-label", "Переключить счёт. " + profile.name + " · " + selected.title
+        + " · " + selected.currency + " · " + context.account);
     $("#greeting").textContent = "Здравствуйте, " + name.split(/\s+/)[0];
     $("#avatar").textContent = name.split(/\s+/).slice(0, 2).map(part => part[0]).join("");
     document.querySelectorAll(".context").forEach(node => node.textContent = profile.name + " · " + context.account);
@@ -532,6 +547,7 @@ async function changeSelection(selection) {
         showContext(result);
         const fragment = resetChat();
         if (result.followup) {
+            starter.hidden = true;
             fragment.append(messageNode(result.followup.message, "assistant"));
             if (result.followup.preview) fragment.append(showPreview(result.followup.preview));
             else if (result.followup.message.includes("Использовать выбранный счёт")) fragment.append(addAccountChoice());
@@ -555,15 +571,15 @@ async function changeSelection(selection) {
 }
 
 
-function transaction(doc) {
+function transaction(doc, showDate = true) {
     const incoming = doc.direction === "in";
     const detail = element("details", null, "transaction");
     const row = element("summary", null, "transaction-row");
     const symbol = element("span", null, "transaction-icon");
     symbol.append(icon(incoming ? "incoming" : "outgoing"));
     const title = element("span", null, "transaction-title");
-    title.append(element("strong", doc.supplier || "Черновик документа"),
-        element("small", date(doc.executed_at || doc.document_date)));
+    title.append(element("strong", doc.supplier || "Черновик документа"));
+    if (showDate) title.append(element("small", date(doc.executed_at || doc.document_date)));
     const amount = element("span", null, "transaction-amount" + (incoming ? " incoming" : ""));
     const prefix = doc.amount_minor == null ? "" : incoming ? "+ " : "− ";
     const status = element("small", doc.status);
@@ -651,7 +667,7 @@ function renderRecent(docs) {
         return;
     }
     const list = element("div", null, "transaction-list");
-    list.append(...docs.map(transaction));
+    list.append(...docs.map(doc => transaction(doc)));
     const fragment = document.createDocumentFragment();
     fragment.append(list);
     const currency = profile.accounts.find(a => a.number === context.account).currency;
@@ -681,7 +697,7 @@ function renderOperations(docs, offset) {
             list = element("div", null, "transaction-list");
             fragment.append(element("h2", day, "day-heading"), list);
         }
-        list.append(transaction(doc));
+        list.append(transaction(doc, false));
     }
     const limit = operations.limit;
     const pagination = element("div", null, "history-pagination");
@@ -708,6 +724,7 @@ function navigate() {
     if (id === activeSection) return;
     if (activeSection) pagePositions[activeSection] = window.scrollY;
     activeSection = id;
+    if (id === "assistant") queueComposerLayout();
     document.body.classList.toggle("chat-active", id === "assistant");
     queueKeyboardLayout();
     for (const section of sections) section.hidden = section.id !== id;
@@ -724,7 +741,7 @@ function navigate() {
 function showSettings() {
     if (!settings.open) {
         settings.showModal();
-        appear(settings);
+        appear(settings, 235);
     }
 }
 
@@ -732,15 +749,56 @@ profileSelect.onchange = () => changeSelection({client_id: profileSelect.value})
 accountSelect.onchange = () => changeSelection({client_id: context.client_id, account: accountSelect.value});
 $("#settings-toggle").onclick = showSettings;
 $("#settings-close").onclick = () => settings.close();
-$("#switch-account").onclick = () => { showSettings(); accountSelect.focus(); };
+$("#switch-account").onclick = $("#chat-account").onclick = () => { showSettings(); accountSelect.focus(); };
 $("#native-settings").hidden = location.pathname !== "/mobile/";
-$("#message-form").onsubmit = event => { event.preventDefault(); send(input.value.trim()); };
-document.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => {
-    if (b.closest(".quick-actions")) {
+const composer = $("#message-form");
+let composerHeight;
+function resizeComposer() {
+    input.style.height = "auto";
+    const height = input.scrollHeight + 2;
+    input.style.height = height + "px";
+    const measured = input.offsetHeight;
+    const changed = measured !== composerHeight;
+    composerHeight = measured;
+    return changed;
+}
+
+function queueComposerLayout() {
+    composerDirty = true;
+    queueChatFrame();
+}
+
+function setDraft(value) {
+    input.value = value;
+    queueComposerLayout();
+}
+
+function submitDraft() {
+    const draft = input.value;
+    send(draft.trim(), activeVersion, false, draft);
+}
+composer.onsubmit = event => { event.preventDefault(); submitDraft(); };
+input.addEventListener("input", queueComposerLayout);
+input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        if (!event.repeat) submitDraft();
+    }
+});
+$("#prompt-menu").onclick = () => {
+    if (prompts.open) return;
+    prompts.showModal();
+    appear(prompts, 235);
+};
+$("#prompts-close").onclick = () => prompts.close();
+document.querySelectorAll("[data-prompt]").forEach(button => button.onclick = () => {
+    if (prompts.open) prompts.close();
+    if (activeSection !== "assistant") {
         location.hash = "#assistant";
         navigate();
     }
-    send(b.dataset.prompt);
+    setDraft(button.dataset.prompt);
+    input.focus();
 });
 $("#review-status").onclick = event => send(event.currentTarget.textContent, activeVersion, true);
 window.addEventListener("hashchange", navigate);
@@ -786,6 +844,7 @@ function layoutKeyboard() {
     if (keyboard !== keyboardOpen) document.body.classList.toggle("keyboard", keyboard);
     if (height !== viewportHeight) document.documentElement.style.setProperty("--viewport", height + "px");
     if (covered !== navTaken) document.documentElement.style.setProperty("--nav-covered", covered + "px");
+    if (width !== viewportWidth && activeSection === "assistant") composerDirty = true;
     viewportWidth = width;
     viewportHeight = height;
     keyboardOpen = keyboard;

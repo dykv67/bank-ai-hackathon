@@ -27,7 +27,11 @@ def measure(browser, url, assets=None):
                 kind = "text/css" if name.endswith(".css") else "application/javascript"
                 route.fulfill(body=assets[name], content_type=kind)
 
-            for name in assets:
+            def use_document(route):
+                route.fulfill(response=route.fetch(), body=assets["index.html"])
+
+            page.route(url + "/", use_document)
+            for name in ("chat.js", "styles.css"):
                 page.route("**/static/" + name, use_asset)
 
         cdp = context.new_cdp_session(page)
@@ -61,7 +65,8 @@ def measure(browser, url, assets=None):
         navigation["operations_reads"] = len(reads)
 
         page.get_by_role("link", name="Помощник", exact=True).click()
-        page.get_by_role("button", name="Прогноз", exact=True).click()
+        page.locator("#message").fill("Хватит ли денег до конца месяца?")
+        page.locator("#message").press("Enter")
         expect(page.locator(".forecast-chart")).to_be_visible()
         counts = counters()
         page.evaluate("""async () => {
@@ -89,15 +94,15 @@ def difference(after, before):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", help="Git revision with compatible HTML/API to compare CSS and JS against")
+    parser.add_argument("--baseline", help="Git revision with a compatible API to compare the frontend against")
     options = parser.parse_args()
     assets = {}
     if options.baseline:
         assets[options.baseline] = {
             name: subprocess.check_output(["git", "show", options.baseline + ":static/" + name], cwd=ROOT)
-            for name in ("chat.js", "styles.css")
+            for name in ("index.html", "chat.js", "styles.css")
         }
-    assets["working-tree"] = {name: (ROOT / "static" / name).read_bytes() for name in ("chat.js", "styles.css")}
+    assets["working-tree"] = {name: (ROOT / "static" / name).read_bytes() for name in ("index.html", "chat.js", "styles.css")}
     with ExitStack() as cleanup:
         temp = tempfile.TemporaryDirectory()
         cleanup.callback(cleanup_temporary, temp)

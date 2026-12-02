@@ -109,7 +109,7 @@ def check_keyboard_and_entrance(page, url, reduced=False):
     expect(confirm).to_be_enabled()
     expect(message).to_be_focused()
     expect(tabs).to_be_hidden()
-    confirm.scroll_into_view_if_needed()
+    confirm.evaluate("node => node.scrollIntoView({block: 'center'})")
     expect(confirm).to_be_in_viewport(ratio=1)
     count = 0 if reduced else 1
     assert preview.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
@@ -131,6 +131,57 @@ def check_keyboard_and_entrance(page, url, reduced=False):
     forecast = page.locator(".payment").filter(has=page.locator(".forecast-chart")).last
     expect(forecast).to_be_visible()
     assert forecast.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
+
+
+def check_full_chat(page, url, width, height):
+    page.goto(url + "/#assistant")
+    field = page.locator("#message")
+    menu = page.get_by_role("button", name="Быстрые действия", exact=True)
+    expect(menu).to_be_enabled()
+    conversation = page.locator(".conversation")
+    bounds = conversation.bounding_box()
+    assert bounds["height"] >= height * (.7 if width == 390 else .6)
+    assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+    expect(page.get_by_role("heading", name="Помощник", exact=True)).to_have_count(1)
+    expect(page.locator("#chat-account-currency")).to_have_text("BYN")
+    one_line = field.bounding_box()["height"]
+    if width == 390:
+        page.locator("#chat-account").click()
+        profile = page.locator("#profile")
+        original = profile.input_value()
+        alternate_label = profile.locator("option").nth(1).text_content()
+        profile.select_option(index=1)
+        expect(page.locator("#home-profile")).to_have_text(alternate_label)
+        profile.select_option(original)
+        expect(page.locator("#chat-account-currency")).to_have_text("BYN")
+        page.get_by_role("button", name="Закрыть настройки").click()
+    menu.click()
+    sheet = page.get_by_role("dialog", name="Быстрые действия")
+    expect(sheet).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(sheet).to_be_hidden()
+    menu.click()
+    sheet.get_by_role("button", name="Повторить платёж").click()
+    expect(field).to_have_value("Повтори последний платёж поставщику")
+    expect(conversation.locator(".message.user")).to_have_count(0)
+    field.fill("Строка")
+    field.press("End")
+    field.press("Shift+Enter")
+    expect(field).to_have_value("Строка\n")
+    field.fill("Одна\nДве\nТри\nЧетыре\nПять\nШесть")
+    expect(field).to_be_focused()
+    page.wait_for_function("() => document.querySelector('#message').offsetHeight > 70")
+    assert one_line >= 48 and field.bounding_box()["height"] <= 106
+    assert field.evaluate("node => node.scrollHeight > node.clientHeight")
+    expect(conversation.locator(".message.user")).to_have_count(0)
+    draft = "Найди последний платёж\nСевер Снаб"
+    field.fill(draft)
+    page.route("**/api/chat", lambda route: route.abort())
+    field.press("Enter")
+    expect(conversation.locator(".message.failure")).to_be_visible()
+    expect(field).to_have_value(draft)
+    expect(page.locator("#chat-start")).to_be_hidden()
+    expect(page.get_by_role("button", name="Восстановить соединение")).to_be_visible()
 
 
 def check_confirmed_payment_after_paging(page, url):
@@ -191,6 +242,7 @@ def exercise(page, context, url, output):
     page.get_by_role("button", name="Закрыть настройки").click()
     page.get_by_role("link", name="Помощник", exact=True).click()
     page.get_by_role("button", name="Прогноз", exact=True).click()
+    page.locator("#message").press("Enter")
     plot = page.locator(".forecast-chart")
     expect(plot).to_be_visible()
     slider = plot.get_by_role("slider")
@@ -223,10 +275,16 @@ def exercise(page, context, url, output):
     confirm.click()
     expect(page.get_by_text("Решение могло дойти до сервера", exact=False)).to_be_visible()
     expect(confirm).to_be_disabled()
+    expect(page.get_by_role("button", name="Проверить статус платежа")).to_be_visible()
     context.set_offline(False)
     page.get_by_role("button", name="Восстановить соединение").click()
     expect(page.get_by_text("Соединение восстановлено.", exact=False)).to_be_visible()
     expect(confirm).to_be_disabled()
+    status = page.get_by_role("button", name="Проверить статус платежа")
+    expect(status).to_be_visible()
+    status.click()
+    expect(page.get_by_text("В этом контексте нет платежа с неизвестным результатом.")).to_be_visible()
+    expect(status).to_be_hidden()
 
 
 def main():
@@ -252,6 +310,11 @@ def main():
                 for reduced in (False, True):
                     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
                     check_keyboard_and_entrance(page, url, reduced)
+                    page.close()
+                for width, height in ((320, 568), (360, 640), (390, 844), (412, 915), (1280, 800)):
+                    page = browser.new_page(viewport={"width": width, "height": height},
+                                            is_mobile=width < 750, has_touch=width < 750)
+                    check_full_chat(page, url, width, height)
                     page.close()
                 with closing(sqlite3.connect(path / "bank.sqlite")) as db:
                     assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
