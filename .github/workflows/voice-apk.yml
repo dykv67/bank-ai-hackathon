@@ -1,0 +1,59 @@
+name: Voice candidate APK (test only)
+
+on:
+  push:
+    branches: [feature/voice-safe]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
+      - name: Isolate test app from the stable installation
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/AndroidManifest.xml")
+          s = p.read_text(encoding="utf-8")
+          replacements = {
+              'package="by.vadarod.demobank"': 'package="by.vadarod.demobank.voice"',
+              'android:name=".BankActivity"': 'android:name="by.vadarod.demobank.BankActivity"',
+              'android:label="Форма"': 'android:label="Форма · Голос (тест)"',
+              'android:versionName="1.0.4"': 'android:versionName="1.0.4-test"',
+          }
+          for old, new in replacements.items():
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          p.write_text(s, encoding="utf-8")
+          PY
+      - name: Compile and verify bundled resources
+        shell: bash
+        run: |
+          bash android/build.sh
+          python3 -B android/check_bundle.py
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging android/build/bank-beta.apk | grep "name='by.vadarod.demobank.voice'"
+          mkdir -p voice-artifact
+          cp android/build/bank-beta.apk voice-artifact/forma-voice-test.apk
+          printf 'Source: %s\nPackage: by.vadarod.demobank.voice\nTest-only signing key; does not replace v1.0.3.\n' "$GITHUB_SHA" > voice-artifact/BUILD.txt
+          (cd voice-artifact && sha256sum forma-voice-test.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forma-voice-android-test
+          path: voice-artifact/
+          retention-days: 7
+          if-no-files-found: error
