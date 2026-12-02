@@ -25,7 +25,10 @@ def initialize(db):
         account TEXT NOT NULL, snapshot_hash TEXT NOT NULL, digest TEXT NOT NULL,
         issued REAL NOT NULL, expires REAL NOT NULL, issues INTEGER NOT NULL,
         failed INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0)""")
-    db.execute("CREATE INDEX IF NOT EXISTS challenge_issue_limit ON payment_challenges(client_id, issued)")
+    db.execute("""CREATE TABLE IF NOT EXISTS payment_code_issues(
+        challenge TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        issued REAL NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS payment_code_issue_time ON payment_code_issues(issued)")
 
 
 def snapshot_hash(draft):
@@ -54,6 +57,29 @@ def memory_code(challenge, now):
         return entry[0] if entry else None
 
 
+def forget_invalid(db, session_id):
+    """Prune deliveries on committed changes, including failures and context changes."""
+    now = time.time()
+    memory_code(None, now)
+    with _notification_lock:
+        candidates = [key for key, entry in _notifications.items() if entry[2] == session_id]
+    if not candidates:
+        return
+    row = db.execute("""SELECT c.challenge FROM payment_challenges c
+        JOIN sessions s ON s.id=c.session_id AND s.version=c.version
+        JOIN drafts d ON d.version=c.version AND d.session_id=s.id
+        WHERE s.id=? AND d.state='pending' AND c.used=0 AND c.failed<?
+        AND min(s.expires,d.expires,c.expires)>? AND c.client_id=s.client_id AND c.account=s.account
+        AND d.client_id=s.client_id AND d.account=s.account
+        AND EXISTS(SELECT 1 FROM control WHERE id=1 AND writes_paused=0)""",
+        (session_id, MAX_ATTEMPTS, now)).fetchone()
+    live = row["challenge"] if row else None
+    with _notification_lock:
+        for key in candidates:
+            if key != live:
+                _notifications.pop(key, None)
+
+
 def issue(db, session, version, resend):
     now = time.time()
     memory_code(None, now)
@@ -66,14 +92,17 @@ def issue(db, session, version, resend):
         if old:
             if old["used"] or old["failed"] >= MAX_ATTEMPTS:
                 raise HTTPException(429, "Лимит попыток исчерпан. Подготовьте новое превью.")
-            if not resend or (now - old["issued"] < RESEND_DELAY and memory_code(old["challenge"], now)):
-                return {"challenge": old["challenge"], "expires": old["expires"], "resend_after": old["issued"] + RESEND_DELAY}
+            resend_after = old["issued"] + RESEND_DELAY
+            if (not resend or now < resend_after) and memory_code(old["challenge"], now):
+                return {"challenge": old["challenge"], "expires": old["expires"], "resend_after": resend_after}
+            if not resend or now < resend_after:
+                raise HTTPException(409, "Старый код недоступен. Запросите новый код после паузы повторной выдачи.")
             if old["issues"] >= MAX_ISSUES:
                 raise HTTPException(429, "Лимит выдачи кодов исчерпан. Подготовьте новое превью.")
-        too_many = db.execute("""SELECT count(*) FROM payment_challenges
-            WHERE (client_id=? OR session_id=?) AND issued>?""",
-            (session["client_id"], session["id"], now - LIFETIME)).fetchone()[0] >= 8
-        if not old and too_many:
+        db.execute("DELETE FROM payment_code_issues WHERE issued<=?", (now - LIFETIME,))
+        too_many = db.execute("""SELECT count(*) FROM payment_code_issues
+            WHERE client_id=? OR session_id=?""", (session["client_id"], session["id"])).fetchone()[0] >= 8
+        if too_many:
             raise HTTPException(429, "Слишком много запросов кода. Повторите позже.")
         challenge = secrets.token_hex(16)
         code = f"{secrets.randbelow(1_000_000):06d}"
@@ -85,10 +114,12 @@ def issue(db, session, version, resend):
             issued=excluded.issued,expires=excluded.expires,issues=payment_challenges.issues+1""",
             (version, challenge, session["id"], session["client_id"], session["account"],
              snapshot_hash(draft), digest(challenge, code), now, expires))
-        with _notification_lock:
-            if old:
-                _notifications.pop(old["challenge"], None)
-            _notifications[challenge] = (code, expires)
+        db.execute("INSERT INTO payment_code_issues VALUES(?,?,?,?)",
+                   (challenge, session["client_id"], session["id"], now))
+    with _notification_lock:
+        if old:
+            _notifications.pop(old["challenge"], None)
+        _notifications[challenge] = (code, expires, session["id"])
     return {"challenge": challenge, "expires": expires, "resend_after": now + RESEND_DELAY}
 
 

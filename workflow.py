@@ -105,6 +105,7 @@ def conversation(request, response):
                 audit = Audit(db, s)
                 invalidate(db, s, audit, "session_expired")
                 audit.record("security", state="blocked", reason="session_expired")
+            confirmation.forget_invalid(db, s["id"])
             s = None
         if not s:
             sid = secrets.token_urlsafe(32)
@@ -114,7 +115,10 @@ def conversation(request, response):
             response.set_cookie("bank_demo_session", sid, httponly=True, samesite="strict",
                                 secure=request.url.scheme == "https", max_age=SESSION_SECONDS)
             s = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-        yield db, s
+        try:
+            yield db, s
+        finally:
+            confirmation.forget_invalid(db, s["id"])
 
 
 def invalidate(db, s, audit=None, reason="new_request"):
@@ -460,6 +464,7 @@ def decide(db, s, bank, version, confirm, *, authorization=None):
         audit.record("confirm", run_id=version, stage="confirm", state="completed", outcome="recorded",
                      doc=snapshot["source_id"])
     # The confirmation and immutable snapshot are now durable before the first POST.
+    confirmation.forget_invalid(db, s["id"])
     doc_id = None
     step = "создание"
     try:

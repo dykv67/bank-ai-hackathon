@@ -2,8 +2,9 @@ name: Python tests
 
 on:
   push:
-    branches: [work, main]
+    branches: [work, main, feature/business-intelligence-v1.2.0]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
