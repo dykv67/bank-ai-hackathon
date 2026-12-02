@@ -1,0 +1,115 @@
+"""Exercise the redesigned shell against the real local API, optionally capturing screens."""
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+from service_support import ROOT, cleanup_temporary, start_service
+
+
+def exercise(page, context, url, output):
+    page.goto(url)
+    expect(page.locator("#balance")).to_contain_text("BYN")
+    expect(page.locator("#recent .transaction")).to_have_count(4)
+    if output:
+        page.wait_for_load_state("networkidle")
+        page.screenshot(path=output / "01-home.png")
+
+    page.get_by_role("button", name="Переключить счёт").click()
+    expect(page.locator("#settings")).to_be_visible()
+    account = page.locator("#account")
+    previous = account.input_value()
+    alternative = account.locator("option").nth(1).get_attribute("value")
+    account.select_option(alternative)
+    expect(page.locator("#account-caption")).to_contain_text(alternative)
+    account.select_option(previous)
+    expect(page.locator("#account-caption")).to_contain_text(previous)
+    page.locator("#theme").select_option("dark")
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.get_by_role("button", name="Закрыть настройки").click()
+    page.get_by_role("link", name="Операции", exact=True).click()
+    expect(page.locator("#history .day-heading").first).to_be_visible()
+    first = page.locator("#history .transaction").first
+    first.locator("summary").click()
+    expect(first.locator(".transaction-details")).to_be_visible()
+    if output:
+        page.screenshot(path=output / "03-operations.png")
+    page.get_by_role("button", name="Более ранние").click()
+    expect(page.get_by_role("button", name="Более новые")).to_be_visible()
+    page.get_by_role("button", name="Более новые").click()
+    expect(page.get_by_role("button", name="Более ранние")).to_be_visible()
+
+    page.get_by_role("button", name="Настройки", exact=True).click()
+    page.locator("#theme").select_option("light")
+    page.get_by_role("button", name="Закрыть настройки").click()
+    page.get_by_role("link", name="Помощник", exact=True).click()
+    page.get_by_role("button", name="Прогноз", exact=True).click()
+    plot = page.locator(".forecast-chart")
+    expect(plot).to_be_visible()
+    slider = plot.get_by_role("slider")
+    before = plot.locator("output").inner_text()
+    slider.focus()
+    slider.press("Home")
+    expect(plot.locator("output")).not_to_have_text(before)
+    slider.blur()
+    assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+    page.locator(".conversation").evaluate("(el) => {el.scrollTop = el.querySelector('.payment').offsetTop - el.offsetTop}")
+    if output:
+        page.screenshot(path=output / "02-assistant.png")
+
+    message = page.locator("#message")
+    message.focus()
+    page.set_viewport_size({"width": 390, "height": 520})
+    expect(page.locator(".tabs")).to_be_hidden()
+    expect(message).to_be_in_viewport()
+    message.blur()
+    page.set_viewport_size({"width": 390, "height": 844})
+
+    # Use an exact generated recipient such that the server can prepare a preview.
+    message.fill("Повтори платёж по УНП 000100012")
+    message.press("Enter")
+    confirm = page.get_by_role("button", name="Подтвердить в симуляции")
+    expect(confirm).to_be_enabled()
+    context.set_offline(True)
+    confirm.click()
+    expect(page.get_by_text("Решение могло дойти до сервера", exact=False)).to_be_visible()
+    expect(confirm).to_be_disabled()
+    context.set_offline(False)
+    page.get_by_role("button", name="Восстановить соединение").click()
+    expect(page.get_by_text("Соединение восстановлено.", exact=False)).to_be_visible()
+    expect(confirm).to_be_disabled()
+
+
+def main():
+    output = Path(os.environ["SCREENSHOT_DIR"]) if os.environ.get("SCREENSHOT_DIR") else None
+    if output:
+        output.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        temporary = tempfile.TemporaryDirectory()
+        cleanup.callback(cleanup_temporary, temporary)
+        path = Path(temporary.name)
+        subprocess.run([sys.executable, "-B", "-m", "generate_demo", "--directory", str(path),
+                        "--seed", "8271", "--as-of", "2026-12-01"], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)
+        env = dict(os.environ, BANK_DEMO_DIR=str(path))
+        env["MOCK_API_URL"] = start_service("mock_api", path, env, cleanup.callback)
+        url = start_service("app", path, env, cleanup.callback)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                exercise(context.new_page(), context, url, output)
+            finally:
+                browser.close()
+        with closing(sqlite3.connect(path / "bank.sqlite")) as db:
+            assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
+    print("Mobile Chromium: dashboard, account switching, theme, pagination, chart, keyboard and safe reconnect passed")
+
+
+if __name__ == "__main__":
+    main()

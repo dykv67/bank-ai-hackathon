@@ -90,8 +90,14 @@ def verify_completed_payment(page, url):
     field.press("Enter")
     page.get_by_role("button", name="Подтвердить в симуляции").click()
     expect(page.get_by_text("Исполнение пока не подтверждено", exact=False)).to_be_visible()
+    field.fill("Отмена")
+    field.press("Enter")
+    expect(page.get_by_text("Текущий запрос отмены не изменил его состояние.", exact=False)).to_be_visible()
     page.get_by_role("link", name="Операции", exact=True).click()
-    expect(page.locator("#operations").get_by_text("Демонстрация", exact=True)).to_be_visible()
+    operations = page.locator("#operations")
+    operation = operations.locator(".transaction").filter(has_text="Демонстрация")
+    operation.locator("summary").click()
+    expect(operation.get_by_text("Демонстрация", exact=True)).to_be_visible()
 
 
 def main():
