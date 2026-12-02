@@ -35,6 +35,7 @@ class PaymentQuery:
     before_id: str | None = None
     repeat_after: bool | None = None
     selected_only: bool | None = None
+    purpose: str | None = None
 
     def merge(self, update):
         return replace(self, **{field.name: getattr(update, field.name) for field in fields(update)
@@ -93,16 +94,18 @@ AMOUNT_WITH_CURRENCY = re.compile(rf"(?<![\d.,-])(?P<amount>{AMOUNT})\s*(?P<curr
 AMOUNT_WITH_MARKER = re.compile(rf"\b(?:на\s+|сумм[ауеы]\s*[:=]?\s*)(?P<amount>{AMOUNT})(?![\d.,])")
 UNP = re.compile(r"\b(?:унп\s*[:№]?\s*)?(?P<unp>\d{9})\b")
 QUOTED = re.compile(r"""[«"“„]([^»"”]{1,120})[»"”]""")
+PURPOSE = re.compile(r"\bназначени[её](?:\s+плат[её]жа)?\s*[:=]\s*(.*)$", re.IGNORECASE | re.DOTALL)
 WORD = re.compile(r"[^\W_]+(?:[-&][^\W_]+)*")
 MONTHS = ("январ", "феврал", "март", "апрел", "ма", "июн", "июл", "август", "сентябр",
           "октябр", "ноябр", "декабр")
 MONTH = "(?:" + "|".join(f"{base}[а-я]*" if base != "ма" else "май|мая|мае" for base in MONTHS) + ")"
 DAY = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})"
 FORECAST = re.compile(
-    r"\b(?:прогноз\w*|хватит\s+ли|(?:не\s+)?хват\w+\s+(?:денег|средств)|"
+    r"\b(?:прогн[оа]з\w*|спрогноз\w*|хватит\s+ли|(?:не\s+)?хват\w+\s+(?:денег|средств)|"
     r"остан(?:ется|утся)|законч(?:атся|ится)\s+(?:деньги|средства)|"
     r"(?:регулярн\w*|предстоящ\w*|будущ\w*)\s+(?:расход\w*|списан\w*|платеж\w*)|предстоит\s+оплатить|"
-    r"что\s+(?:мне\s+)?(?:надо|нужно)\s+будет\s+оплатить|кассов\w*\s+разрыв)\b"
+    r"что\s+(?:мне\s+)?(?:надо|нужно)\s+будет\s+оплатить|кассов\w*\s+разрыв|"
+    r"денежн\w*\s+(?:просад\w*|подушк\w*|резерв\w*|разрыв\w*))\b"
 )
 FORECAST_WHY = re.compile(r"(как.*посчитал|откуда.*цифр|операци\w*.*учит\w*|почему|объясн|поясн)")
 FORECAST_PERIOD = re.compile(rf"\b(?:до\s+|к\s+|через\s+|на\s+)?(?:{DAY}|завтра|послезавтра|"
@@ -126,6 +129,14 @@ AMOUNT_WORDS = {
     "триста": 300, "четыреста": 400, "пятьсот": 500, "шестьсот": 600, "семьсот": 700,
     "восемьсот": 800, "девятьсот": 900, "полторы": Decimal("1.5"),
 }
+WEEKDAYS = ("понедельник", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресень")
+WEEKDAY = re.compile(r"\b(?:до|к)\s+(" + "|".join(base + r"\w*" for base in WEEKDAYS) + r")\b")
+COUNT_WORDS = {word: value for word, value in AMOUNT_WORDS.items() if type(value) is int and value <= 20}
+COUNT_WORDS.update({"пару": 2, "трое": 3, "четверо": 4})
+RELATIVE_DAYS = re.compile(
+    r"\b(?:через|на)\s+(?:(\d{1,4}|" + "|".join(COUNT_WORDS) + r")\s+)?"
+    r"(день|дня|дней|сут(?:ки|ок)|недел\w*|месяц\w*)\b"
+)
 THOUSANDS = {"тысяча", "тысячу", "тысячи", "тысяч"}
 WORD_MONEY = re.compile(
     r"\b(?P<amount>(?:минус\s+)?(?:(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS))
@@ -181,8 +192,8 @@ def extract_money(text, payment_slots):
 
 def forecast_period_reply(message):
     text = normalize(message).strip(" .?!")
-    text = re.sub(r"^(?:а\s+)?(?:если\s+(?:посмотреть|посчитать|взять)\s+)?", "", text)
-    return bool(FORECAST_PERIOD.fullmatch(text))
+    text = re.sub(r"^(?:(?:а|тогда)\s+)?(?:если\s+(?:(?:посмотреть|посчитать|взять)\s+)?)?", "", text)
+    return bool(FORECAST_PERIOD.fullmatch(text) or RELATIVE_DAYS.fullmatch(text) or WEEKDAY.fullmatch(text))
 
 
 def forecast_horizon(message, today):
@@ -190,7 +201,11 @@ def forecast_horizon(message, today):
     if match := re.search(rf"\b({DAY})\b", text):
         return date_value(match[1])
     if match := re.search(rf"\b(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b", text):
-        return date(int(match[3] or today.year), month_number(match[2]), int(match[1]))
+        deadline = date(int(match[3] or today.year), month_number(match[2]), int(match[1]))
+        return deadline.replace(year=today.year + 1) if not match[3] and deadline < today else deadline
+    if match := WEEKDAY.search(text):
+        weekday = next(index for index, stem in enumerate(WEEKDAYS) if match[1].startswith(stem))
+        return today + timedelta(days=(weekday - today.weekday()) % 7 or 7)
     if "послезавтра" in text:
         return today + timedelta(days=2)
     if "завтра" in text:
@@ -201,8 +216,9 @@ def forecast_horizon(message, today):
         return shift_month(today.replace(day=1), 2) - timedelta(days=1)
     if re.search(r"следующ\w*\s+недел", text):
         return today + timedelta(days=13-today.weekday())
-    if match := re.search(r"\b(?:через|на)\s+(?:(\d+)\s+)?(д(?:ень|ня|ней)|недел\w*|месяц\w*)\b", text):
-        n = int(match[1] or "1")
+    if match := RELATIVE_DAYS.search(text):
+        count = match[1] or "1"
+        n = int(count) if count.isdecimal() else COUNT_WORDS[count]
         if n > 366:
             raise ValueError("period too long")
         if match[2].startswith("месяц"):
@@ -210,7 +226,8 @@ def forecast_horizon(message, today):
         return today + timedelta(days=n * (7 if match[2].startswith("недел") else 1))
     if re.search(r"\bдо\s+кон\w*\s+месяца\b", text):
         return shift_month(today.replace(day=1), 1) - timedelta(days=1)
-    if re.search(r"\b(?:дат\w*|заданн\w*|указанн\w*|период\w*|до|через|сегодня|вчера)\b", text):
+    if re.search(r"\b(?:дат\w*|заданн\w*|указанн\w*|период\w*|горизонт\w*|квартал\w*|суток|"
+                 r"до|через|сегодня|вчера)\b", text):
         raise ValueError("missing or unsupported horizon")
     return shift_month(today.replace(day=1), 1) - timedelta(days=1)
 
@@ -282,7 +299,10 @@ def extract_period(text, today):
 
 
 def parse_message(message, classifier, today=None, payment_slots=False):
-    text = normalize(message).strip(" .!")
+    purpose = PURPOSE.search(message)
+    if purpose and not (payment_slots or NEW_ACTION.search(normalize(message[:purpose.start()]))):
+        purpose = None
+    text = normalize(message[:purpose.start()] if purpose else message).strip(" .!;,")
     exact = {"да": Intent.CONFIRM, "подтвердить в симуляции": Intent.CONFIRM, "подтверждаю": Intent.CONFIRM,
              "нет": Intent.CANCEL, "отмена": Intent.CANCEL, "отмени": Intent.CANCEL}
     if text in exact:
@@ -309,7 +329,8 @@ def parse_message(message, classifier, today=None, payment_slots=False):
     if re.search(r"\b(?:курс\w*\s+валют|погод\w*|цен\w+\s+акци\w*)\b", text):
         return Command(clarification="Доступны поиск, повтор платежа и прогноз остатка по счёту.")
     finance = re.search(r"\b(?:денег|деньг\w*|средств\w*|баланс\w*|остат\w*|бюджет\w*|"
-                        r"счет\w*|оплат\w*|списан\w*|расход\w*|трат\w*|платеж\w*|кассов\w*)\b", text)
+                        r"счет\w*|оплат\w*|списан\w*|расход\w*|трат\w*|платеж\w*|кассов\w*|"
+                        r"денежн\w*)\b", text)
     forecast_suffix = re.search(r"\bпрогноз\s+(.+)$", text)
     forecast_only = re.fullmatch(r"(?:(?:нужен|покажи|покажите|дай|сделай)\s+)?прогноз\s*\??", text)
     forecast_with_period = forecast_suffix and forecast_period_reply(forecast_suffix[1])
@@ -321,11 +342,14 @@ def parse_message(message, classifier, today=None, payment_slots=False):
     if (any(EDIT.match(w) for w in words)
             or re.search(r"\b(?:с\s+другой\s+суммой|на\s+другую\s+сумму)\b", text)
             or re.match(r"^(?:да|подтверждаю)\s*[,;]", text)):
-        return Command(clarification="Доступен повтор исполненного платежа по его реквизитам. Для поиска укажите сумму или период.")
+        return Command(clarification="Исполненный платёж можно повторить по его реквизитам. "
+                                     "Для другой суммы подготовьте новый платёж.")
     if len(cues) > 1 or ("или" in words and (cues or NEW_ACTION.search(text)
                                            or any(PAYMENT.match(word) for word in words))):
         return Command(clarification="Уточните один запрос или одного поставщика.")
     inferred = Intent(classifier.predict(text))
+    if inferred == Intent.FORECAST and finance and Intent.REPEAT not in cues and not NEW_ACTION.search(text):
+        return Command(Intent.FORECAST, explicit=True)
     bank_subject = (TRANSFER_OBJECT.search(text) or any(PAYMENT.match(word) for word in words)
                     or re.search(r"\b(?:баланс\w*|остат\w*|трат\w*|бюджет\w*|унп|byn|usd|eur|евро)\b", text))
     if not (bank_subject or references or selected):
@@ -381,11 +405,12 @@ def parse_message(message, classifier, today=None, payment_slots=False):
         )
     query = PaymentQuery(supplier or None, amount_minor=amount, currency=currency,
                          date_from=start.isoformat() if start else None, date_to=end.isoformat() if end else None,
-                         repeat_after=True if sequence else None, selected_only=True if selected else None)
+                         repeat_after=True if sequence else None, selected_only=True if selected else None,
+                         purpose=purpose[1].strip() if purpose else None)
     if cues:
         intent = next(iter(cues))
         if intent == Intent.REPEAT and amount is not None:
-            return Command(clarification="Повтор сохраняет исходную сумму. Чтобы искать по сумме, укажите, что нужен поиск.")
+            return Command(clarification="Повтор сохраняет исходную сумму. Для другой суммы подготовьте новый платёж.")
         if sequence and intent != Intent.SEARCH:
             return Command(clarification="Сначала уточните, какой платёж нужно найти.")
         return Command(intent, query, references, explicit=True)

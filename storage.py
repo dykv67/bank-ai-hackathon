@@ -3,10 +3,18 @@ import sqlite3
 from pathlib import Path
 
 
-def connect(name: str) -> sqlite3.Connection:
-    folder = Path(os.environ.get("BANK_DEMO_DIR", Path(__file__).parent / "local-data"))
-    folder.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(folder / f"{name}.sqlite", timeout=10)
+def data_directory():
+    return Path(os.environ.get("BANK_DEMO_DIR", Path(__file__).parent / "local-data"))
+
+
+def connect(name: str, folder=None) -> sqlite3.Connection:
+    folder = folder if folder is not None else data_directory()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = folder / f"{name}.sqlite"
+    # Set permissions at creation. Existing files retain their operator-configured ACLs.
+    fd = os.open(file, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(file, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     return db

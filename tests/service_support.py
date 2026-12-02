@@ -21,7 +21,7 @@ import uvicorn
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     Path(sys.argv[2]).write_text(str(sock.getsockname()[1]), encoding="ascii")
-    config = uvicorn.Config(sys.argv[1] + ":app", access_log=False)
+    config = uvicorn.Config(sys.argv[1] + ":app", access_log=False, proxy_headers=False)
     server = uvicorn.Server(config)
 
     def request_shutdown():
@@ -56,7 +56,7 @@ def start_service(module, folder, env, cleanup):
         try:
             port = int(port_file.read_text(encoding="ascii"))
             url = f"http://127.0.0.1:{port}"
-            with urlopen(url + "/openapi.json", timeout=.5):
+            with urlopen(url + "/healthz", timeout=.5):
                 return url
         except (FileNotFoundError, ValueError, URLError, TimeoutError):
             time.sleep(.05)

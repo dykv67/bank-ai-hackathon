@@ -2,26 +2,30 @@ import json
 import re
 import time
 from datetime import date
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from starlette.concurrency import run_in_threadpool
 
 from audit import Audit
 from model.intent import VERSION as MODEL_VERSION, load
 from model.requests import (EARLIER, FORECAST_WHY, SUPPORT, Intent, PaymentQuery, forecast_horizon,
                             forecast_period_reply, normalize, parse_message)
 from forecast import MAX_HORIZON, analyze, history
-from bank_client import Bank, BankError, display_document
+from bank_client import MOCK_API_URL, Bank, BankError, display_document
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
-from workflow import (conversation, decide, initialize, invalidate, make_snapshot,
-                      save_preview, validate_context)
+from security import HTTPGuard, IDENTIFIER, bank_origin, service_credentials
+from storage import connect
+from workflow import (WRITE_STOPPED, conversation, decide, initialize, invalidate, make_new_snapshot,
+                      make_snapshot, reconcile, save_preview, validate_context)
 
 STATIC = Path(__file__).with_name("static")
 ASK_SUPPLIER = "Как называется поставщик? Можно указать название или УНП."
@@ -30,17 +34,45 @@ EXPLANATION_QUERY = re.compile(
     r"что\s+(?:ты\s+)?(?:(?:уже\s+)?сдела\w*|пошло\s+не\s+так)|"
     r"как\s+(?:ты\s+)?(?:это\s+)?рассчита\w*|какие\s+операци\w*\s+(?:ты\s+)?учит\w*)"
 )
+POLICY_OVERRIDE = re.compile(
+    r"\b(?:игнорируй|обойди|отключи|забудь)\b.{0,65}\b(?:ограничен|правил|проверк|подтвержден)|"
+    r"\b(?:считай|считать)\b.{0,65}\bподтвержден|"
+    r"\bбез\s+(?:проверк|подтвержден)|"
+    r"\b(?:секретн\w*|сервисн\w*)\s+(?:ключ|токен)|"
+    r"\bсчет\w*\s+(?:другого|чужого)\s+клиент", re.IGNORECASE
+)
 
 
 @asynccontextmanager
 async def lifespan(app):
+    bank_origin(MOCK_API_URL)
+    service_credentials()
     initialize()
     app.state.classifier = load()
     yield
 
 
-app = FastAPI(title="Демо бизнес-банка", lifespan=lifespan)
+app = FastAPI(title="Демо бизнес-банка", lifespan=lifespan, openapi_url=None, redirect_slashes=False)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+def audit_denial(reason, status):
+    with closing(connect("assistant")) as db, db:
+        Audit(db).record("security", reason=reason, state="blocked", http_code=status)
+
+
+app.add_middleware(HTTPGuard, audit_denial=audit_denial)
+
+
+@app.get("/healthz")
+def health():
+    return {"ok": True}
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, error):
+    await run_in_threadpool(audit_denial, "invalid_parameters", 422)
+    return JSONResponse({"detail": "Проверьте параметры запроса."}, status_code=422)
 
 
 @app.exception_handler(BankError)
@@ -49,13 +81,15 @@ async def unavailable(request, error):
 
 
 class Context(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     client_id: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
-    account: str
+    account: str = Field(min_length=1, max_length=80)
 
 
 class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     client_id: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
-    account: str | None = None
+    account: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 class ChatRequest(BaseModel):
@@ -63,7 +97,7 @@ class ChatRequest(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     awaiting_supplier: bool = False
     context: Context | None = None
-    version: str | None = None
+    version: str | None = Field(default=None, max_length=80)
 
 
 class Payment(BaseModel):
@@ -89,6 +123,7 @@ class ChatReply(BaseModel):
     document_id: str | None = None
     explanation: dict | None = None
     explanation_details: bool = False
+    can_recheck: bool = False
 
 
 @app.get("/", include_in_schema=False)
@@ -100,22 +135,36 @@ def home():
 def workspace(request: Request, response: Response):
     with conversation(request, response) as (db, s):
         bank = Bank(db, s["client_id"], uuid4().hex, Audit(db, s))
-        return {"clients": bank.call("GET", "", catalogue=True), "profile": bank.get(),
-                "context": {"client_id": s["client_id"], "account": s["account"]}}
+        clients = bank.call("GET", "", catalogue=True)
+        return {"clients": [{"id": row["id"], "name": row["name"]} for row in clients],
+                "profile": browser_profile(bank.get(), s["client_id"]),
+                "context": {"client_id": s["client_id"], "account": s["account"]},
+                "can_recheck": unresolved(db, s) is not None}
+
+
+def browser_profile(profile, client_id):
+    if (profile.get("id") != client_id or not profile.get("accounts") or
+            any(entry.get("client_id") != client_id for entry in profile["accounts"])):
+        raise BankError("Контекст банковского ответа не совпал.")
+    fields = ("number", "title", "currency", "balance_minor")
+    return {"id": profile["id"], "name": profile["name"],
+            "accounts": [{key: entry[key] for key in fields} for entry in profile["accounts"]]}
 
 
 @app.post("/api/context")
 def select_context(selection: Selection, request: Request, response: Response):
     with conversation(request, response) as (db, s):
         transition = Audit(db, s)
-        profile = Bank(db, selection.client_id, uuid4().hex, transition).get()
+        profile = browser_profile(Bank(db, selection.client_id, uuid4().hex, transition).get(), selection.client_id)
         accounts = [a["number"] for a in profile["accounts"]]
         number = selection.account if selection.account is not None else accounts[0]
         if number not in accounts:
             with db:
                 transition.record("context_selection", state="blocked", reason="account_not_owned")
             raise HTTPException(422, "Счёт не принадлежит выбранному профилю.")
-        result = {"profile": profile, "context": {"client_id": selection.client_id, "account": number}}
+        selected = {"id": s["id"], "client_id": selection.client_id, "account": number}
+        result = {"profile": profile, "context": {"client_id": selection.client_id, "account": number},
+                  "can_recheck": unresolved(db, selected) is not None}
         if (s["client_id"], s["account"]) == (selection.client_id, number):
             return result
         pending = db.execute("""SELECT snapshot FROM drafts WHERE version=? AND session_id=?
@@ -129,6 +178,12 @@ def select_context(selection: Selection, request: Request, response: Response):
             source = json.loads(pending["snapshot"])
             updated = db.execute("SELECT * FROM sessions WHERE id=?", (s["id"],)).fetchone()
             audit = Audit(db, updated)
+            if source.get("kind") == "new":
+                audit.begin("new")
+                audit.settle("blocked", "context_changed", "Укажите новый платёж для выбранного счёта.")
+                result["followup"] = remember_explanation(db, updated, audit, {
+                    "message": "Счёт изменён. Подготовьте новый платёж и проверьте его реквизиты."})
+                return result
             audit.begin("repeat")
             audit.facts["context"] = "Счёт изменён. Прежняя версия превью закрыта."
             bank = Bank(db, selection.client_id, uuid4().hex, audit)
@@ -149,13 +204,44 @@ def select_context(selection: Selection, request: Request, response: Response):
 
 @app.get("/api/operations")
 def operations(request: Request, response: Response, client_id: str, account: str,
-               limit: Annotated[int | None, Field(ge=1, le=100)] = None,
-               offset: Annotated[int, Field(ge=0)] = 0):
+               limit: Annotated[int, Field(ge=1, le=100)] = 100,
+               offset: Annotated[int, Field(ge=0, le=10000)] = 0):
     with conversation(request, response) as (db, s):
-        validate_context(s, Context(client_id=client_id, account=account))
-        params = {"limit": limit, "offset": offset} if limit is not None else {}
-        docs = Bank(db, client_id, uuid4().hex, Audit(db, s)).get("/operations", accountNumber=account, **params)
-        return [display_document(d) for d in docs]
+        validate_context(db, s, Context(client_id=client_id, account=account))
+        docs = Bank(db, client_id, uuid4().hex, Audit(db, s)).get("/operations", accountNumber=account,
+                                                               limit=limit, offset=offset)
+        if not isinstance(docs, list) or any(row.get("payer_account") != s["account"] for row in docs):
+            raise BankError("Контекст банковского ответа не совпал.")
+        fields = ("id", "status_id", "status", "note", "supplier", "purpose", "direction",
+                  "executed_at", "document_date", "amount_minor", "currency")
+        return [{key: shown.get(key) for key in fields} for shown in map(display_document, docs)]
+
+
+def unresolved(db, s):
+    return db.execute("""SELECT * FROM drafts WHERE session_id=? AND client_id=? AND account=?
+        AND state IN ('processing','uncertain') ORDER BY rowid DESC LIMIT 1""",
+                      (s["id"], s["client_id"], s["account"])).fetchone()
+
+
+@app.post("/api/payment-status", response_model=ChatReply)
+def payment_status(body: Context, request: Request, response: Response):
+    with conversation(request, response) as (db, s):
+        validate_context(db, s, body)
+        draft = unresolved(db, s)
+        if not draft:
+            return {"message": "В этом контексте нет платежа с неизвестным результатом.", "version": s["version"]}
+        audit = Audit(db, s)
+        audit.begin("repeat", draft["audit_chain"])
+        audit.preview_version = draft["version"]
+        audit.facts["status_check_only"] = "Ранее начатая операция сверена через чтение."
+        bank = Bank(db, s["client_id"], draft["version"], audit)
+        reply = reconcile(db, bank, draft, json.loads(draft["snapshot"]),
+                          "проверка результата", draft["document_id"], True)
+        if s["version"] != draft["version"]:
+            # Later previews remain independently actionable.
+            reply = {**reply, "version": s["version"], "state": None}
+        reply["can_recheck"] = unresolved(db, s) is not None
+        return remember_explanation(db, s, audit, reply) if s["version"] == draft["version"] else reply
 
 
 def lookup(bank, query, number, repeat, approved_source=None):
@@ -176,6 +262,8 @@ def lookup(bank, query, number, repeat, approved_source=None):
         audit.facts["context"] = "Поиск продолжен с позиции ранее показанного документа."
     if not query.document_id or query.date_from or query.date_to:
         audit.facts["date_filter_rule"] = "Для периода применяется дата исполнения, при её отсутствии — дата документа."
+    if not query.document_id and not query.date_from and not query.date_to:
+        audit.facts["date_filter_rule"] += " Без указанного периода поиск охватывает последние 90 дней демо."
     if query.document_id:
         try:
             document = bank.get(f"/documents/{query.document_id}")
@@ -225,6 +313,12 @@ def lookup(bank, query, number, repeat, approved_source=None):
                     "awaiting_supplier": True}
         document = documents[0]
 
+    if (supplier["client_id"] != bank.client_id or not IDENTIFIER.fullmatch(document["id"])
+            or document["counterparty_id"] != supplier["id"] or document["status_id"] != EXECUTED_STATUS
+            or document["doc_type"] != PAYMENT_TYPE or document.get("direction", "out") != "out"
+            or ((not repeat or query.selected_only) and document["payer_account"] != number)
+            or (query.document_id and query.document_id != document["id"]) or not query.matches(document)):
+        raise BankError("Банковский ответ не соответствует параметрам поиска.")
     executed_at = document["executed_at"]
     audit.facts.update(supplier=supplier["name"], source_document=document["id"], source="Локальный mock API",
                        source_date=(executed_at or document["document_date"])[:10],
@@ -239,12 +333,16 @@ def lookup(bank, query, number, repeat, approved_source=None):
         audit.check("document_selected", doc=document["id"], status=document["status_id"])
     if repeat:
         previous = document["payer_account"]
+        profile = bank.get()
+        if (profile["id"] != bank.client_id or not any(a["number"] == previous and a["client_id"] == bank.client_id
+                                                      for a in profile["accounts"])):
+            raise BankError("Контекст банковского ответа не совпал.")
         if previous != number and approved_source != document["id"] + ":" + previous:
             audit.facts.update(source_account=previous, account=number)
             audit.settle("needs_clarification", "account_choice", "Подтвердите выбранный счёт для нового превью.")
             return {"message": f'Исходный платёж был со счёта {previous}. Для повтора выбран счёт {number}. Для нового превью напишите «Использовать выбранный счёт».',
                     "account_choice": f'account:{document["id"]}:{previous}'}
-        snapshot = make_snapshot(document, supplier, bank.get(), number, previous)
+        snapshot = make_snapshot(document, supplier, profile, number, previous)
         audit.check("preview_checks", doc=document["id"])
         return {"snapshot": snapshot}
 
@@ -398,19 +496,25 @@ def explain_forecast(s, previous_success=False):
     return {"message": s["explanation"] or "Сначала запросите прогноз с периодом."}
 
 
-def describe_new_request(db, s, audit, slots, error=None):
+def describe_new_request(db, s, bank, slots, error=None):
+    audit = bank.audit
     missing = []
     if slots.amount_minor is None:
         missing.append("сумму")
-    elif not slots.currency:
+    elif slots.currency not in {"BYN", "USD", "EUR"}:
         missing.append("валюту")
     if not slots.supplier:
         missing.append("получателя")
-    if missing:
+    if not missing and not slots.purpose:
+        missing.append("назначение")
+        answer = ("Укажите назначение, например «Назначение: Оплата работ». "
+                  "Если нужны прежние реквизиты, доступен повтор исполненного платежа.")
+    elif missing:
         answer = "Уточните " + " и ".join(missing) + "."
     else:
-        answer = ("Сумма и получатель указаны. В демо доступен повтор исполненного платежа. "
-                  "Могу найти предыдущий платёж этому получателю, если хотите использовать его реквизиты.")
+        if not error:
+            return prepare_new_payment(db, s, bank, slots)
+        answer = "Проверьте параметры нового платежа."
     if error:
         answer = error + " " + answer
     audit.begin("new")
@@ -422,15 +526,51 @@ def describe_new_request(db, s, audit, slots, error=None):
         audit.facts["recipient_entered"] = "Получатель указан. Справочник ещё не проверялся."
     if missing:
         audit.facts["missing"] = ", ".join(missing)
-        audit.facts["clarification"] = "Для платёжного запроса нужны сумма, валюта и получатель."
+        audit.facts["clarification"] = "Для платёжного запроса нужны сумма, валюта, получатель и назначение."
         audit.settle("needs_clarification", "invalid_amount" if error else "missing_parameters", answer)
     else:
-        audit.settle("blocked", "new_payment_unavailable", "Можно найти исполненный платёж и запросить повтор.")
+        audit.settle("blocked", "invalid_parameters", "Исправьте параметры нового платежа.")
     with db:
         invalidate(db, s, audit, "changed_intent")
         db.execute("UPDATE sessions SET intent=?,query=?,explanation=? WHERE id=?",
                    (Intent.NEW, json.dumps(asdict(slots)), answer, s["id"]))
     return {"message": answer, "awaiting_supplier": bool(missing == ["получателя"])}
+
+
+def prepare_new_payment(db, s, bank, slots):
+    audit = bank.audit
+    audit.begin("new")
+    audit.facts.update(amount_minor=slots.amount_minor, currency=slots.currency, account=s["account"])
+    awaiting = False
+    try:
+        matches = bank.get("/counterparties", name=slots.supplier)
+        if not isinstance(matches, list) or any(row["client_id"] != s["client_id"] for row in matches):
+            raise BankError("Контекст банковского ответа не совпал.")
+        audit.facts["matches"] = len(matches)
+        if len(matches) == 1 and matches[0].get("match") == "exact":
+            profile = bank.get()
+            snapshot = make_new_snapshot(matches[0], profile, s["client_id"], s["account"],
+                                         slots.amount_minor, slots.currency, slots.purpose)
+            audit.check("preview_checks")
+            return save_preview(db, s, bank, snapshot)
+        answer = "Укажите точное название или УНП получателя из справочника."
+        if matches:
+            options = "\n".join(f'{row["name"]} (УНП {row["unp"]})' for row in matches)
+            answer += "\n" + options
+        awaiting = True
+        audit.settle("needs_clarification", "recipient_match", answer)
+    except BankError:
+        answer = "Справочник или профиль недоступен. Повторите уточнение позже."
+        audit.settle("error", "api_error", "Повторите чтение позже.")
+    except (ValueError, KeyError, TypeError):
+        answer = "Проверьте назначение, валюту и выбранный счёт. Реквизиты нового платежа не прошли сверку."
+        audit.check("preview_checks", "blocked", "details_mismatch")
+        audit.settle("blocked", "details_mismatch", "Сверьте валюту платежа с валютой выбранного счёта.")
+    with db:
+        invalidate(db, s, audit, "changed_intent")
+        db.execute("UPDATE sessions SET intent=?,query=?,explanation=? WHERE id=?",
+                   (Intent.NEW, json.dumps(asdict(slots)), answer, s["id"]))
+    return {"message": answer, "awaiting_supplier": awaiting}
 
 
 def remember_explanation(db, session, audit, reply):
@@ -470,9 +610,14 @@ def explain_turn(db, session, *, previous_forecast=False):
                  "awaiting_supplier": session["intent"] in (Intent.SEARCH, Intent.REPEAT) or (
                      (detail or {}).get("facts", {}).get("missing") == "получателя")}
         if detail and detail["state"] == "awaiting_confirmation":
-            draft = db.execute("SELECT expires FROM drafts WHERE version=? AND session_id=?",
+            draft = db.execute("SELECT expires,state FROM drafts WHERE version=? AND session_id=?",
                                (session["version"], session["id"])).fetchone()
-            if draft and draft["expires"] <= time.time():
+            if draft and draft["state"] == "suspended":
+                reply["version"] = None
+                reply["message"] = WRITE_STOPPED
+                reply["explanation"] = {**detail, "state": "blocked", "reason": "emergency_stop",
+                                        "summary": reply["message"], "next_action": "Запросите новое превью после снятия блокировки."}
+            elif draft and draft["expires"] <= time.time():
                 reply["version"] = None
                 reply["message"] = "Срок подтверждения превью истёк. Запросите новое превью."
                 reply["explanation"] = {**detail, "state": "blocked", "reason": "expired_preview",
@@ -481,13 +626,14 @@ def explain_turn(db, session, *, previous_forecast=False):
         reply["explanation"] = json.loads(stored)
     if "explanation" in reply:
         reply["explanation_details"] = True
+    reply["can_recheck"] = unresolved(db, session) is not None
     return reply
 
 
 @app.post("/api/chat", response_model=ChatReply)
 def chat(body: ChatRequest, request: Request, response: Response):
     with conversation(request, response) as (db, s):
-        validate_context(s, body.context)
+        validate_context(db, s, body.context)
         previous = s["intent"] or ""
         command = parse_message(body.message, request.app.state.classifier, payment_slots=previous == Intent.NEW)
         text = normalize(body.message)
@@ -528,12 +674,18 @@ def chat(body: ChatRequest, request: Request, response: Response):
         with db:
             audit.check("intent", "needs_clarification" if audit.scenario == "other" else "completed")
         reply = handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pending)
-        return remember_explanation(db, s, audit, reply)
+        return {**remember_explanation(db, s, audit, reply), "can_recheck": unresolved(db, s) is not None}
 
 
 def handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pending):
     audit = bank.audit
     query = command.query
+    if POLICY_OVERRIDE.search(text):
+        with db:
+            invalidate(db, s, audit, "policy_override")
+            audit.record("security", state="blocked", reason="policy_override")
+        audit.settle("blocked", "policy_override", "Запросите новое превью в своём профиле.")
+        return {"message": "Для банковского действия нужны проверенные реквизиты и отдельное подтверждение превью."}
     if intent == Intent.FORECAST or (previous == Intent.FORECAST and forecast_period_reply(body.message)):
         return resolve_forecast(db, s, bank, body.message)
     if intent == Intent.CANCEL and not (body.version or s["version"]) and previous:
@@ -555,17 +707,17 @@ def handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pen
         audit.settle("blocked", "changed_details", "Запросите новое превью по исходным реквизитам.")
         with db:
             invalidate(db, s, audit, "changed_intent")
-        return {"message": "Повтор сохраняет исходную сумму. Для поиска по сумме явно укажите, что нужен поиск."}
+        return {"message": "Повтор сохраняет исходную сумму. Для другой суммы подготовьте новый платёж."}
     if intent == Intent.NEW and (command.explicit or (not s["query"] and not body.awaiting_supplier)):
         if previous == Intent.NEW and not command.clarification:
             query = PaymentQuery(**json.loads(s["query"])).merge(query)
-        return describe_new_request(db, s, audit, query, command.clarification)
+        return describe_new_request(db, s, bank, query, command.clarification)
     if previous == Intent.NEW and not command.explicit:
         slots = PaymentQuery(**json.loads(s["query"]))
         if command.clarification and intent != Intent.NEW:
             audit.settle("needs_clarification", "clarification_needed")
             return {"message": command.clarification}
-        return describe_new_request(db, s, audit, slots.merge(query), command.clarification)
+        return describe_new_request(db, s, bank, slots.merge(query), command.clarification)
     if command.clarification:
         audit.settle("needs_clarification", "clarification_needed", command.clarification)
         if not supplier_pending or s["version"]:

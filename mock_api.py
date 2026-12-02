@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
@@ -7,21 +8,23 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from storage import connect
 from calendar_utils import minsk_today
+from security import HTTPGuard, IDENTIFIER, MAX_AMOUNT_MINOR, REQUEST_ID, WRITES, allowed_route, service_credentials
 
 DEMO_CLIENT_ID = "demo"
 DEFAULT_ACCOUNT = "DEMO-BYN-1001"
+COMPACT_SEARCH_DAY = date(2026, 12, 1)
 PAYMENT_TYPE = "PAYDOCBY"
 EXECUTED_STATUS = 17041
 STATUS = {10: "Черновик", 20: "Заполнен", 31: "Ожидает вторую подпись", 32: "Отклонён",
           17020: "Принят банком", 17041: "Исполнен"}
 SIGN_RESULTS = {"accepted": 17020, "second_signature": 31, "rejected": 32}
-SERVICE_TOKEN = os.environ.get("MOCK_SERVICE_TOKEN", "local-demo-service")
 FIXTURE = Path(__file__).with_name("mock_data.sql")
 
 
@@ -42,32 +45,74 @@ def initialize_bank(db, fixture=FIXTURE):
                       (payer_account, currency, status_id, executed_at, id)""")
         db.execute("""INSERT OR IGNORE INTO accounts(number,client_id,title,currency,balance_minor)
                       VALUES('DEMO-BYN-1003','demo','Малый остаток','BYN',15000)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS security_events(
+            id INTEGER PRIMARY KEY,time TEXT DEFAULT CURRENT_TIMESTAMP,
+            reason_code TEXT NOT NULL,http_code INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS demo_control(
+            id INTEGER PRIMARY KEY CHECK(id=1),fail_next_search INTEGER NOT NULL)""")
+        db.execute("INSERT OR IGNORE INTO demo_control VALUES(1,0)")
 
 
 @asynccontextmanager
 async def lifespan(app):
     app.state.sign_status = SIGN_RESULTS[os.environ.get("MOCK_SIGN_RESULT", "accepted")]
+    app.state.credentials = service_credentials()
     with closing(connect("bank")) as db:
         initialize_bank(db)
         app.state.db = db
         yield
 
 
-app = FastAPI(title="Локальный mock API", lifespan=lifespan)
+app = FastAPI(title="Локальный mock API", lifespan=lifespan, openapi_url=None, redirect_slashes=False)
+
+
+def audit_denial(reason, status):
+    with closing(connect("bank")) as db, db:
+        db.execute("INSERT INTO security_events(reason_code,http_code) VALUES(?,?)", (reason, status))
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, error):
+    audit_denial("invalid_parameters", 422)
+    return JSONResponse({"detail": "Проверьте параметры запроса."}, status_code=422)
+
+
+@app.get("/healthz")
+async def health():
+    return {"ok": True}
 
 
 @app.middleware("http")
 async def record_write(request: Request, call_next):
-    if request.method in {"POST", "PATCH"}:
-        if request.headers.get("Authorization") != f"Bearer {SERVICE_TOKEN}":
-            return JSONResponse({"detail": "Требуется сервисный ключ"}, status_code=403)
-        if not request.headers.get("X-Request-ID"):
+    path = request.scope["path"]
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    writer = request.method in WRITES
+    expected = "Bearer " + request.app.state.credentials[writer]
+    supplied = request.headers.get("Authorization", "")
+    if not supplied.isascii() or not secrets.compare_digest(supplied, expected):
+        audit_denial("invalid_service_credential", 403)
+        return JSONResponse({"detail": "Требуется сервисный ключ с подходящими полномочиями."}, status_code=403)
+    segments = path.removeprefix("/api/v1/clients").split("/")
+    if ((path == "/api/v1/clients" and request.method != "GET") or
+            (path != "/api/v1/clients" and (not path.startswith("/api/v1/clients/") or
+            len(segments) < 2 or not IDENTIFIER.fullmatch(segments[1]) or
+            not allowed_route(request.method, "/" + "/".join(segments[2:]) if len(segments) > 2 else "")))):
+        audit_denial("bank_tool_not_allowed", 404)
+        return JSONResponse({"detail": "Маршрут недоступен."}, status_code=404)
+    if writer:
+        request_id = request.headers.get("X-Request-ID", "")
+        if not REQUEST_ID.fullmatch(request_id):
+            audit_denial("invalid_request_id", 400)
             return JSONResponse({"detail": "Требуется X-Request-ID"}, status_code=400)
         db = request.app.state.db
         with db:
             db.execute("INSERT INTO write_calls(request_id,method,route) VALUES(?,?,?)",
-                       (request.headers["X-Request-ID"], request.method, request.url.path))
+                       (request_id, request.method, path))
     return await call_next(request)
+
+
+app.add_middleware(HTTPGuard, audit_denial=audit_denial, bank=True)
 
 
 def one(db, sql, *params):
@@ -159,11 +204,24 @@ async def counterparties(client_id: str, request: Request, name: str = Query(min
 @app.get(BASE + "/documents")
 async def documents(client_id: str, request: Request, counterpartyId: str, accountNumber: str | None = None,
                     docType: str = PAYMENT_TYPE, statusId: int = EXECUTED_STATUS,
-                    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
-                    amountMinor: int | None = Query(None, gt=0),
+                    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, le=10000),
+                    amountMinor: int | None = Query(None, gt=0, le=MAX_AMOUNT_MINOR),
                     currency: str | None = None, dateFrom: date | None = None, dateTo: date | None = None,
                     beforeId: str | None = None):
     db = request.app.state.db
+    with db:
+        fail_once = db.execute("""UPDATE demo_control SET fail_next_search=0
+                                WHERE id=1 AND fail_next_search=1""").rowcount
+    if fail_once:
+        audit_denial("simulated_read_failure", 500)
+        raise HTTPException(500, "Ошибка чтения в симуляции.")
+    if dateFrom is None and dateTo is None:
+        calendar = db.execute("SELECT 1 FROM sqlite_master WHERE name='demo_dataset'").fetchone()
+        dateTo = (date.fromisoformat(db.execute("SELECT as_of FROM demo_dataset").fetchone()[0])
+                  if calendar else COMPACT_SEARCH_DAY)
+        dateFrom = dateTo - timedelta(days=89)
+    if dateFrom and dateTo and dateFrom > dateTo:
+        raise HTTPException(422, "Некорректный диапазон дат")
     one(db, "SELECT id FROM clients WHERE id=?", client_id)
     sql = """SELECT d.* FROM documents d JOIN accounts a ON a.number=d.payer_account
         WHERE a.client_id=? AND counterparty_id=? AND doc_type=? AND status_id=?
@@ -190,12 +248,12 @@ async def documents(client_id: str, request: Request, counterpartyId: str, accou
 
 @app.get(BASE + "/operations")
 async def operations(client_id: str, request: Request, accountNumber: str,
-                     limit: int | None = Query(None, ge=1, le=100), offset: int = Query(0, ge=0)):
+                     limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0, le=10000)):
     db = request.app.state.db
     account(db, client_id, accountNumber)
     return [public_doc(row) for row in db.execute("""SELECT * FROM documents WHERE payer_account=?
         ORDER BY COALESCE(executed_at,document_date) DESC, rowid DESC LIMIT ? OFFSET ?""",
-        (accountNumber, limit if limit is not None else -1, offset))]
+        (accountNumber, limit, offset))]
 
 
 @app.get(BASE + "/account-balance")
@@ -212,10 +270,10 @@ async def account_balance(client_id: str, request: Request, accountNumber: str):
 @app.get(BASE + "/account-history")
 async def account_history(client_id: str, request: Request, accountNumber: str,
                           dateFrom: date, dateTo: date, limit: int = Query(100, ge=1, le=100),
-                          offset: int = Query(0, ge=0)):
+                          offset: int = Query(0, ge=0, le=10000)):
     db = request.app.state.db
     selected = account(db, client_id, accountNumber)
-    if dateFrom > dateTo or dateTo == date.max:
+    if dateFrom > dateTo or dateTo == date.max or (dateTo - dateFrom).days > 366:
         raise HTTPException(422, "Некорректный диапазон дат")
     return [dict(row) for row in db.execute("""
         SELECT id, payer_account, currency, direction, status_id, executed_at, amount_minor,
@@ -227,35 +285,39 @@ async def account_history(client_id: str, request: Request, accountNumber: str,
 
 
 class Create(BaseModel):
-    payer_account: str
+    model_config = ConfigDict(extra="forbid")
+    payer_account: str = Field(min_length=1, max_length=80)
 
 
 class Details(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    counterparty_id: str
-    supplier: str
-    unp: str
-    recipient_account: str
-    payer_account: str
-    amount_minor: int = Field(strict=True, gt=0)
-    currency: str
-    purpose: str = Field(min_length=1)
+    counterparty_id: str = Field(min_length=1, max_length=80)
+    supplier: str = Field(min_length=1, max_length=200)
+    unp: str = Field(pattern=r"^[0-9]{9}$")
+    recipient_account: str = Field(min_length=1, max_length=80)
+    payer_account: str = Field(min_length=1, max_length=80)
+    amount_minor: int = Field(strict=True, gt=0, le=MAX_AMOUNT_MINOR)
+    currency: str = Field(pattern=r"^(BYN|USD|EUR)$")
+    purpose: str = Field(min_length=1, max_length=500)
 
 
 @app.post(BASE + "/documents", status_code=201)
-async def create(client_id: str, body: Create, request: Request, x_idempotency_key: str = Header(min_length=1)):
+async def create(client_id: str, body: Create, request: Request, response: Response,
+                 x_idempotency_key: str = Header(pattern=r"^[a-f0-9]{32}-create$")):
     db = request.app.state.db
     account(db, client_id, body.payer_account)
     previous = db.execute("SELECT * FROM documents WHERE create_key=?", (x_idempotency_key,)).fetchone()
     if previous:
         if previous["payer_account"] != body.payer_account:
             raise HTTPException(409)
+        response.headers["Location"] = f'/api/v1/clients/{client_id}/documents/{previous["id"]}'
         return public_doc(previous)
     doc_id = f"SIM-{uuid4().hex[:16]}"
     with db:
         db.execute("""INSERT INTO documents(id, status_id, document_date, payer_account, create_key)
             VALUES(?,10,?,?,?)""", (doc_id, datetime.now(ZoneInfo("Europe/Minsk")).isoformat(timespec="seconds"),
                                     body.payer_account, x_idempotency_key))
+    response.headers["Location"] = f"/api/v1/clients/{client_id}/documents/{doc_id}"
     return public_doc(get_doc(db, client_id, doc_id))
 
 
@@ -290,7 +352,8 @@ async def fill(client_id: str, doc_id: str, body: Details, request: Request):
 
 
 @app.post(BASE + "/documents/{doc_id}/sign")
-async def sign(client_id: str, doc_id: str, request: Request, x_idempotency_key: str = Header(min_length=1)):
+async def sign(client_id: str, doc_id: str, request: Request,
+               x_idempotency_key: str = Header(pattern=r"^[a-f0-9]{32}-sign$")):
     db = request.app.state.db
     doc = get_doc(db, client_id, doc_id)
     if doc["sign_key"] == x_idempotency_key:

@@ -4,13 +4,22 @@ from time import monotonic
 from http.client import HTTPException as TransportError
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from audit import Audit
-from mock_api import SERVICE_TOKEN, STATUS
+from mock_api import STATUS
+from security import IDENTIFIER, MAX_READ, WRITES, allowed_route, bank_origin, service_credentials
 
 MOCK_API_URL = os.environ.get("MOCK_API_URL", "http://127.0.0.1:8011").rstrip("/")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
 def display_document(doc):
@@ -39,13 +48,47 @@ class Bank:
         self.run_id = run_id
         self.audit = audit or Audit(db)
 
+    def writer_allowed(self, method, route, body, key):
+        approval = self.db.execute("""SELECT snapshot,document_id FROM drafts
+            WHERE version=? AND client_id=? AND state='processing'
+            AND EXISTS (SELECT 1 FROM events WHERE run_id=drafts.version AND event='confirm')""",
+                                   (self.run_id, self.client_id)).fetchone()
+        if not approval:
+            return False
+        details = json.loads(approval["snapshot"])["details"]
+        if route == "/documents":
+            return (method == "POST" and body == {"payer_account": details["payer_account"]}
+                    and key == self.run_id + "-create")
+        if not approval["document_id"]:
+            return False
+        expected = "/documents/" + approval["document_id"]
+        if (method, route, body, key) == ("PATCH", expected, details, None):
+            proof = "create"
+        elif (method, route, body, key) == ("POST", expected + "/sign", None, self.run_id + "-sign"):
+            proof = "verify_document"
+        else:
+            return False
+        return self.db.execute("""SELECT 1 FROM events WHERE turn_id=? AND stage=? AND
+            document_id=? AND state='completed' LIMIT 1""",
+                               (self.audit.turn_id, proof, approval["document_id"])).fetchone() is not None
+
     def call(self, method, route="", *, params=None, body=None, key=None, catalogue=False):
+        if not (IDENTIFIER.fullmatch(self.client_id) and (not catalogue or (method, route) == ("GET", ""))
+                and allowed_route(method, route)):
+            with self.db:
+                self.audit.record("security", state="blocked", reason="bank_tool_not_allowed")
+            raise BankError("Банковский инструмент недоступен.")
+        if method in WRITES and (params or not self.writer_allowed(method, route, body, key)):
+            with self.db:
+                self.audit.record("security", state="blocked", reason="write_without_approval")
+            raise BankError("Отсутствует серверное разрешение на запись.")
         path = "/api/v1/clients" if catalogue else f"/api/v1/clients/{self.client_id}{route}"
-        url = MOCK_API_URL + path
+        url = bank_origin(MOCK_API_URL) + path
         if params:
             url += "?" + urlencode(params)
         request_id = uuid4().hex
-        headers = {"Authorization": f"Bearer {SERVICE_TOKEN}", "X-Request-ID": request_id}
+        reader, writer = service_credentials()
+        headers = {"Authorization": f"Bearer {writer if method in WRITES else reader}", "X-Request-ID": request_id}
         if key:
             headers["X-Idempotency-Key"] = key
         data = None
@@ -63,7 +106,10 @@ class Bank:
         try:
             with urlopen(Request(url, data=data, headers=headers, method=method), timeout=4) as response:
                 code = response.status
-                result = json.load(response)
+                raw = response.read(MAX_READ + 1)
+                if len(raw) > MAX_READ:
+                    raise ValueError("bank response limit")
+                result = json.loads(raw)
                 outcome = "ok"
                 if isinstance(result, dict) and "status_id" in result:
                     bank_status_id = result["status_id"] if type(result["status_id"]) is int else None
