@@ -84,6 +84,11 @@ small { font-size: .79rem; }
 }
 .badge-dot { display: inline-block; width: 6px; height: 6px; margin-right: 2px; border-radius: 50%; background: currentColor; }
 .icon-button { display: inline-grid; place-items: center; width: 44px; height: 44px; flex: none; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--accent); }
+.voice-icon { width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.voice-button[aria-pressed="true"] { background: var(--hero); border-color: transparent; color: #fff; animation: voice-pulse 1.5s ease-in-out infinite; }
+.voice-status { padding: 2px 4px 7px; color: var(--muted); font-size: .78rem; line-height: 1.35; }
+.voice-status.error { color: var(--danger); }
+@keyframes voice-pulse { 50% { box-shadow: 0 0 0 6px #2f6b4d2e; } }
 
 .layout { max-width: 1264px; margin: 0 auto; }
 main { min-width: 0; padding: 21px 16px calc(var(--nav-height) + 22px + env(safe-area-inset-bottom)); }
@@ -244,7 +249,7 @@ body.chat-active .assistant-header { display: flex; align-items: center; gap: 9p
 .status-action { width: 100%; margin-bottom: 7px; }
 #message-form { display: flex; gap: 7px; align-items: flex-end; }
 #message { flex: 1; min-width: 0; height: var(--tap); min-height: var(--tap); max-height: 106px; overflow-y: auto; resize: none; padding: 11px 10px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--bg); color: var(--ink); font-size: 16px; line-height: 20px; }
-#prompt-menu, .composer-send { width: var(--tap); height: var(--tap); flex: none; padding: 0; }
+#prompt-menu, .composer-send, #voice-input { width: var(--tap); height: var(--tap); flex: none; padding: 0; }
 .payment, .explanation, .result-card { width: 100%; max-width: 37rem; border: 1px solid var(--line); border-radius: 17px; background: var(--surface); padding: 13px; overflow-wrap: anywhere; }
 .payment { border-top: 3px solid var(--accent); }
 .payment h2 { font-size: 1.05rem; line-height: 1.3; }
@@ -289,6 +294,9 @@ dialog::backdrop { background: #14251bb0; }
 .setting-fields legend { color: var(--ink); font-weight: 700; padding-inline: 4px; }
 .simulation-note { border-radius: var(--control-radius); background: var(--surface-soft); padding: 10px; line-height: 1.4; }
 .setting-fields select { width: 100%; margin-bottom: 4px; min-height: 44px; padding: 8px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 11px; }
+.check-field { display: flex; align-items: center; gap: 9px; min-height: 34px; color: var(--ink); font-weight: 650; }
+.check-field input { width: 19px; height: 19px; margin: 0; accent-color: var(--accent); }
+.setting-hint { font-size: .75rem; line-height: 1.35; }
 
 @media (min-width: 750px) {
     :root { --header-height: 74px; }
@@ -328,4 +336,4 @@ dialog::backdrop { background: #14251bb0; }
     .composer-send { margin-left: 7px; }
     .assistant-avatar { margin-right: 10px; }
 }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } .voice-button[aria-pressed="true"] { animation: none; } }

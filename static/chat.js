@@ -20,6 +20,28 @@ const prompts = $("#prompts");
 const starter = $("#chat-start");
 let composerDirty = false;
 const paymentDecisions = /^(да|подтверждаю|подтвердить в симуляции|нет|отмена|отмени)[.! ]*$/i;
+const voiceInput = $("#voice-input");
+const voiceStatus = $("#voice-status");
+const voiceOutput = $("#voice-output");
+const voiceSupport = $("#voice-support");
+let nativeVoice = null;
+try {
+    if (window.FormaVoice && typeof window.FormaVoice.start === "function") nativeVoice = window.FormaVoice;
+} catch (_) { /* The Android bridge is optional. */ }
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const recognitionSupported = Boolean(nativeVoice || SpeechRecognition);
+const synthesisSupported = Boolean(nativeVoice && typeof nativeVoice.speak === "function") || "speechSynthesis" in window;
+let listenActive = false;
+let voiceCancelled = false;
+let voiceFinal = "";
+let voiceInterim = "";
+let voiceTimer = 0;
+let speakReplies = false;
+let voicePreference = null;
+try {
+    voicePreference = localStorage.getItem("forma-voice-output");
+    speakReplies = voicePreference === "on";
+} catch (_) { /* A voice preference is optional. */ }
 
 function replaceChildren(node, ...children) {
     node.textContent = "";
@@ -425,6 +447,7 @@ function resetChat() {
 async function send(message, version = activeVersion, recheck = false, draft = null) {
     if (busy || !message || !context) return;
     busy = true;
+    voiceMessage();
     const decisionRequest = Boolean(version && paymentDecisions.test(message));
     updateControls();
     if (draft !== null) setDraft("");
@@ -475,6 +498,7 @@ async function send(message, version = activeVersion, recheck = false, draft = n
         pending.replaceWith(response);
         scheduleChatScroll(forecastCard || (keyboardOpen && previewCard));
         animateChat(incoming);
+        speakReply(reply.message);
         if (decisionRequest || recheck || reply.state || reply.document_id) {
             invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
@@ -510,6 +534,7 @@ function updateControls() {
     for (const node of document.querySelectorAll("#profile, #account, #switch-account, #chat-account, #prompt-menu, .composer-send, .example, [data-prompt]")) {
         node.disabled = disabled;
     }
+    if (voiceInput) voiceInput.disabled = disabled || !recognitionSupported;
     if (activePreviewCard) {
         activePreviewCard.querySelectorAll(".decision button").forEach(button => button.disabled = disabled);
     }
@@ -732,8 +757,14 @@ function navigate() {
         if (link.hash === "#" + id) link.setAttribute("aria-current", "page");
         else link.removeAttribute("aria-current");
     }
-    if (id !== "assistant") input.blur();
-    else scheduleChatScroll();
+    if (id !== "assistant") {
+        input.blur();
+        stopSpeaking();
+        if (listenActive) {
+            stopRecognition();
+            voiceMessage();
+        }
+    } else scheduleChatScroll();
     window.scrollTo(0, pagePositions[id] || 0);
     loadVisibleOperations();
 }
@@ -778,7 +809,10 @@ function submitDraft() {
     send(draft.trim(), activeVersion, false, draft);
 }
 composer.onsubmit = event => { event.preventDefault(); submitDraft(); };
-input.addEventListener("input", queueComposerLayout);
+input.addEventListener("input", () => {
+    stopSpeaking();
+    queueComposerLayout();
+});
 input.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
@@ -827,6 +861,256 @@ themeField.onchange = () => {
 };
 if (systemTheme.addEventListener) systemTheme.addEventListener("change", applyTheme);
 applyTheme();
+
+const recognitionErrors = {
+    "not-allowed": "Разрешите доступ к микрофону в настройках браузера.",
+    "service-not-allowed": "Браузер запретил распознавание речи.",
+    "audio-capture": "Микрофон не найден. Проверьте устройство.",
+    "network": "Распознавание речи недоступно без сети.",
+    "aborted": "Запись остановлена.",
+    "no-speech": "Речь не распознана. Попробуйте ещё раз.",
+    "language-not-supported": "Русский язык не поддерживается распознаванием.",
+};
+const nativeVoiceErrors = {
+    "not-allowed": "Разрешите доступ к микрофону в настройках приложения.",
+    "unavailable": "На устройстве нет службы распознавания речи.",
+    "busy": "Служба распознавания занята. Попробуйте ещё раз.",
+};
+
+function voiceMessage(message = "", error = false, timeout = 0) {
+    if (!voiceStatus) return;
+    clearTimeout(voiceTimer);
+    voiceStatus.textContent = message;
+    voiceStatus.hidden = !message;
+    voiceStatus.classList.toggle("error", Boolean(message) && error);
+    queueComposerLayout();
+    if (message && timeout) voiceTimer = setTimeout(() => voiceMessage(), timeout);
+}
+
+function voiceDraft(value) {
+    return String(value || "").replace(/\s+/g, " ").trimStart().slice(0, input.maxLength || 200);
+}
+
+function setVoiceListening(listening) {
+    listenActive = listening;
+    if (!voiceInput) return;
+    voiceInput.setAttribute("aria-pressed", listening ? "true" : "false");
+    voiceInput.setAttribute("aria-label", listening ? "Остановить голосовой ввод" : "Голосовой ввод");
+    voiceInput.title = listening ? "Остановить запись" : "Сказать голосом";
+}
+
+function stopSpeaking() {
+    if (nativeVoice && typeof nativeVoice.stopSpeaking === "function") {
+        try { nativeVoice.stopSpeaking(); } catch (_) { /* Speech is best effort. */ }
+    }
+    if ("speechSynthesis" in window) {
+        const synth = window.speechSynthesis;
+        if (synth.speaking || synth.pending) synth.cancel();
+    }
+}
+
+function setSpeakReplies(enabled, remember = true) {
+    speakReplies = Boolean(enabled);
+    if (voiceOutput) voiceOutput.checked = speakReplies;
+    if (remember) {
+        voicePreference = speakReplies ? "on" : "off";
+        try { localStorage.setItem("forma-voice-output", voicePreference); } catch (_) { /* Keep it for this screen. */ }
+    }
+    if (!speakReplies) stopSpeaking();
+}
+
+function russianVoice() {
+    if (!("speechSynthesis" in window)) return null;
+    return window.speechSynthesis.getVoices()
+        .find(voice => /^ru([-_]|$)/i.test(voice.lang || "")) || null;
+}
+
+function speakReply(text) {
+    const message = String(text || "").replace(/\s+/g, " ").trim();
+    if (!speakReplies || !message) return;
+    stopSpeaking();
+    if (nativeVoice && typeof nativeVoice.speak === "function") {
+        try { nativeVoice.speak(message); return; } catch (_) { /* Fall back to the web API. */ }
+    }
+    if (!("speechSynthesis" in window)) return;
+    const voice = russianVoice();
+    const pieces = message.match(/[^.!?…]+[.!?…]+|[^.!?…]+$/g) || [message];
+    let chunk = "";
+    const say = part => {
+        const utterance = new SpeechSynthesisUtterance(part.trim());
+        utterance.lang = "ru-RU";
+        utterance.rate = 1;
+        utterance.pitch = 1;
+        if (voice) utterance.voice = voice;
+        window.speechSynthesis.speak(utterance);
+    };
+    for (const piece of pieces) {
+        if (chunk && chunk.length + piece.length > 180) {
+            say(chunk);
+            chunk = "";
+        }
+        chunk += piece;
+    }
+    if (chunk.trim()) say(chunk);
+}
+
+function finishRecognition() {
+    setVoiceListening(false);
+    if (voiceCancelled) return;
+    const text = (voiceFinal || voiceInterim).trim();
+    if (!text) {
+        voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 5000);
+        return;
+    }
+    setDraft(voiceDraft(text));
+    if (voicePreference === null && synthesisSupported) setSpeakReplies(true);
+    voiceMessage("Отправляю голосовой запрос…");
+    submitDraft();
+}
+
+function stopRecognition(cancelled = true) {
+    voiceCancelled = cancelled;
+    if (nativeVoice) {
+        try { nativeVoice.stop(); } catch (_) { /* The service may already be stopped. */ }
+        setVoiceListening(false);
+        finishRecognition();
+        return;
+    }
+    if (recognition) {
+        try { recognition.stop(); } catch (_) { setVoiceListening(false); }
+    } else {
+        setVoiceListening(false);
+        if (cancelled) voiceMessage();
+    }
+}
+
+let recognition = null;
+function startRecognition() {
+    if (!recognitionSupported) {
+        voiceMessage("Этот браузер не поддерживает голосовой ввод. Откройте чат в Chrome или приложении Форма.", true);
+        return;
+    }
+    if (listenActive) {
+        stopRecognition();
+        voiceMessage("Запись остановлена.", false, 2500);
+        return;
+    }
+    if (busy || connecting || !context) {
+        voiceMessage("Сначала дождитесь подключения к серверу.", true, 5000);
+        return;
+    }
+    stopSpeaking();
+    voiceFinal = "";
+    voiceInterim = "";
+    voiceCancelled = false;
+    voiceMessage("Слушаю… Говорите запрос.");
+    if (nativeVoice) {
+        setVoiceListening(true);
+        try { nativeVoice.start(); } catch (_) {
+            setVoiceListening(false);
+            voiceMessage("Не удалось запустить микрофон.", true, 5000);
+        }
+        return;
+    }
+    if (!recognition) {
+        recognition = new SpeechRecognition();
+        recognition.lang = "ru-RU";
+        recognition.interimResults = true;
+        recognition.continuous = false;
+        recognition.maxAlternatives = 1;
+        recognition.onstart = () => {
+            setVoiceListening(true);
+            voiceMessage("Слушаю… Говорите запрос.");
+        };
+        recognition.onresult = event => {
+            let interim = "", final = "";
+            for (let index = event.resultIndex; index < event.results.length; index++) {
+                const result = event.results[index];
+                const text = result[0] ? result[0].transcript : "";
+                if (result.isFinal) final += text;
+                else interim += text;
+            }
+            if (final) {
+                voiceFinal = (voiceFinal + " " + final).trim();
+                voiceInterim = "";
+                setDraft(voiceDraft(voiceFinal));
+            } else if (interim) {
+                voiceInterim = (voiceFinal + " " + interim).trim();
+                setDraft(voiceDraft(voiceInterim));
+            }
+        };
+        recognition.onerror = event => {
+            if (event.error === "aborted") return;
+            voiceCancelled = event.error !== "no-speech";
+            setVoiceListening(false);
+            voiceMessage(recognitionErrors[event.error] || "Не удалось распознать голос.", true, 6000);
+        };
+        recognition.onend = () => finishRecognition();
+    }
+    try { recognition.start(); } catch (_) {
+        setVoiceListening(false);
+        voiceMessage("Микрофон уже занят. Попробуйте ещё раз.", true, 5000);
+    }
+}
+
+window.formaVoiceEvent = payload => {
+    let event = payload;
+    if (typeof payload === "string") {
+        try { event = JSON.parse(payload); } catch (_) { return; }
+    }
+    if (!event || !event.type) return;
+    if (event.type === "start") {
+        setVoiceListening(true);
+        voiceMessage("Слушаю… Говорите запрос.");
+        return;
+    }
+    if (event.type === "partial") {
+        voiceInterim = String(event.text || "").trim();
+        if (voiceInterim) setDraft(voiceDraft(voiceInterim));
+        return;
+    }
+    if (event.type === "result") {
+        voiceFinal = String(event.text || "").trim();
+        voiceInterim = "";
+        if (voiceFinal) setDraft(voiceDraft(voiceFinal));
+        if (voiceCancelled) {
+            setVoiceListening(false);
+            return;
+        }
+        finishRecognition();
+        return;
+    }
+    if (event.type === "error") {
+        voiceCancelled = true;
+        setVoiceListening(false);
+        const code = String(event.code || "");
+        voiceMessage(nativeVoiceErrors[code] || recognitionErrors[code] || "Не удалось распознать голос.", true, 6000);
+    }
+};
+
+if (voiceInput) {
+    voiceInput.disabled = !recognitionSupported;
+    voiceInput.onclick = () => {
+        if (listenActive) {
+            stopRecognition();
+            voiceMessage("Запись остановлена.", false, 2500);
+        } else {
+            startRecognition();
+        }
+    };
+}
+if (voiceOutput) {
+    voiceOutput.checked = speakReplies;
+    voiceOutput.disabled = !synthesisSupported;
+    if (!synthesisSupported) speakReplies = false;
+    voiceOutput.onchange = () => setSpeakReplies(voiceOutput.checked);
+}
+if (voiceSupport) {
+    if (nativeVoice) voiceSupport.textContent = "Доступно системное распознавание речи Android.";
+    else if (recognitionSupported) voiceSupport.textContent = "Нажмите микрофон и скажите запрос. Работает в Chrome, Edge и приложении Форма.";
+    else voiceSupport.textContent = "Этот браузер не поддерживает голосовой ввод. Откройте чат в Chrome или приложении Форма.";
+    if (!synthesisSupported) voiceSupport.textContent += " Озвучивание ответов недоступно.";
+}
 
 const viewport = window.visualViewport;
 let restHeight, viewportHeight, viewportWidth, keyboardOpen = false;

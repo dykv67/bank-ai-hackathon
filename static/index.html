@@ -91,10 +91,17 @@
                 </div>
                 <div class="composer">
                     <button id="review-status" class="example status-action" type="button" hidden>Проверить статус платежа</button>
+                    <p id="voice-status" class="voice-status" role="status" aria-live="polite" hidden></p>
                     <form id="message-form">
                         <button class="icon-button" id="prompt-menu" type="button" aria-label="Быстрые действия" aria-haspopup="dialog"><i class="icon i-plus" aria-hidden="true"></i></button>
                         <label class="sr-only" for="message">Сообщение</label>
                         <textarea id="message" rows="1" maxlength="200" placeholder="Напишите сообщение" autocomplete="off" enterkeyhint="send" required></textarea>
+                        <button class="icon-button voice-button" id="voice-input" type="button" aria-label="Голосовой ввод" aria-pressed="false" title="Сказать голосом">
+                            <svg class="voice-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                                <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+                                <path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"></path>
+                            </svg>
+                        </button>
                         <button class="send composer-send" type="submit" aria-label="Отправить"><i class="icon i-send" aria-hidden="true"></i></button>
                     </form>
                 </div>
@@ -117,6 +124,11 @@
             <label for="theme">Оформление</label>
             <select id="theme"><option value="light">Светлое</option><option value="dark">Тёмное</option><option value="auto">Как в системе</option></select>
             <a href="/mobile/settings" class="secondary connection-link" id="native-settings" hidden><i class="icon i-signal" aria-hidden="true"></i> Настройки подключения</a>
+        </fieldset>
+        <fieldset>
+            <legend>Голос</legend>
+            <label class="check-field" for="voice-output"><input type="checkbox" id="voice-output"> Озвучивать ответы помощника</label>
+            <p class="setting-hint" id="voice-support">Проверяю поддержку голоса…</p>
         </fieldset>
         <p class="simulation-note"><strong>Демо · Симуляция</strong><br>Используются учебные данные и демонстрационный банк.</p>
     </div>
