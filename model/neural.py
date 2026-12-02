@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import json
+from zipfile import ZipFile
 
 import numpy as np
 
@@ -85,6 +86,13 @@ def train(train_rows, dev_rows):
 def load_candidate():
     if ARTIFACT.stat().st_size > 1_000_000:
         raise ValueError("Unexpected neural artifact size")
+    with ZipFile(ARTIFACT) as bundle:
+        names = {member.filename for member in bundle.infolist()}
+        expected = {key + ".npy" for key in ("w1", "b1", "w2", "b2", "labels", "version",
+                                               "fingerprint", "threshold", "margin")}
+        if names != expected or len(bundle.infolist()) != len(expected) or sum(
+                member.file_size for member in bundle.infolist()) > 1_000_000:
+            raise ValueError("Unexpected neural artifact members")
     with np.load(ARTIFACT, allow_pickle=False) as archive:
         if archive["version"].item() != VERSION or archive["fingerprint"].item() != training_hash():
             raise ValueError("Neural artifact does not match the feature and corpus versions")
