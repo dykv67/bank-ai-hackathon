@@ -43,5 +43,5 @@ class VoiceUiTest(unittest.TestCase):
         script = (ROOT / "static" / "chat.js").read_text(encoding="utf-8")
         # Voice output must never bypass the existing confirmation flow.
         self.assertIn("submitDraft();", script)
-        self.assertIn("speakReply(reply.message);", script)
+        self.assertIn("speakReply(speechSummary(reply));", script)
         self.assertNotIn("voiceConfirm", script)

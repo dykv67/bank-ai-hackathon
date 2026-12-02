@@ -1209,8 +1209,10 @@ function russianVoice() {
 function speechSummary(reply) {
     if (reply.preview) return "Превью платежа готово. Для продолжения потребуется отдельное подтверждение.";
     if (reply.document_id) {
-        const bankStatus = reply.explanation?.steps?.findLast?.(step => step.bank_status)?.bank_status;
-        return bankStatus ? "Статус платежа: " + bankStatus : "Результат платежа доступен на экране.";
+        const bankStatus = reply.explanation?.facts?.bank_status;
+        const summary = bankStatus ? "Статус платежа: " + bankStatus : "Результат платежа доступен на экране.";
+        return reply.state === "cancel_unavailable" ?
+            "Текущий запрос отмены не изменил состояние документа. " + summary : summary;
     }
     if (reply.explanation_details) return "Подробности результата доступны на экране.";
     if (reply.payment) return "Исполненный платёж найден. Сумма " + money(reply.payment.amount_minor, reply.payment.currency) + ".";

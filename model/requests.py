@@ -130,7 +130,7 @@ AMOUNT_WORDS = {
     "восемьсот": 800, "девятьсот": 900, "полторы": Decimal("1.5"),
 }
 WEEKDAYS = ("понедельник", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресень")
-WEEKDAY = re.compile(r"\b(?:до|к|в)\s+(" + "|".join(base + r"\w*" for base in WEEKDAYS) + r")\b")
+WEEKDAY = re.compile(r"\b(?:до|к|в|на)\s+(" + "|".join(base + r"\w*" for base in WEEKDAYS) + r")\b")
 COUNT_WORDS = {word: value for word, value in AMOUNT_WORDS.items() if type(value) is int and value <= 20}
 COUNT_WORDS.update({"пару": 2, "трое": 3, "четверо": 4})
 ORDINAL_DAYS = dict(zip(
