@@ -168,6 +168,33 @@ class MVPSecurityTest(DemoServices, unittest.TestCase):
         self.assertEqual(self.chat("Отмена", version=adjusted["version"])["state"], "cancelled")
         self.assertEqual(self.writes(), self.before)
 
+    def test_cancel_after_submission_keeps_bank_status_and_audits_new_decision(self):
+        version = self.preview()
+        completed = self.chat("да", version=version)
+        document = completed["document_id"]
+        for request in ({}, {"version": version}):
+            rejected = self.chat("Отмена", **request)
+            self.assertEqual((rejected["state"], rejected["document_id"]), ("cancel_unavailable", document))
+            self.assertIn("ранее принят в симуляции", rejected["message"])
+            self.assertIn("запрос отмены не изменил", rejected["message"])
+            self.assertEqual(rejected["explanation"]["write_requests"], 0)
+            self.assertTrue(all("method" not in step for step in rejected["explanation"]["steps"]))
+        self.assertEqual(self.writes(), self.before + 3)
+        self.assertEqual(sql(self.folder, "bank", "SELECT status_id FROM documents WHERE id=?", (document,)),
+                         [(17020,)])
+        self.assertEqual(sql(self.folder, "assistant", """SELECT state FROM events WHERE event='cancel'
+            AND preview_version=? AND reason_code='cancellation_after_submission'""", (version,)),
+                         [("blocked",), ("blocked",)])
+        self.assertEqual(self.chat("да", version=version), completed)
+
+    def test_cancel_after_pending_cancel_reports_no_active_preview(self):
+        version = self.preview()
+        self.assertEqual(self.chat("Отмена", version=version)["state"], "cancelled")
+        second = self.chat("Отмена", version=version)
+        self.assertEqual(second["explanation"]["reason"], "no_pending_preview")
+        self.assertIn("Активного превью", second["message"])
+        self.assertEqual(self.writes(), self.before)
+
     def test_one_shot_read_failure_has_500_then_recovers(self):
         sql(self.folder, "bank", "UPDATE demo_control SET fail_next_search=1")
         failed = self.chat("Найди платёж Север Снаб")

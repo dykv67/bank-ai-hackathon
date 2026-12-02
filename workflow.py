@@ -293,6 +293,32 @@ def reconcile(db, bank, draft, snapshot, step, doc_id, lost_response=False):
                   status=status, reason="unconfirmed_write" if state == "uncertain" else "chain_stopped")
 
 
+def cancel_closed(draft, audit):
+    sent = draft["state"] in {"processing", "uncertain", "complete", "stopped"}
+    reason = "cancellation_after_submission" if sent else "no_pending_preview"
+    next_action = "Сверьте состояние в «Операциях» или через проверку статуса." if sent else None
+    document = draft["document_id"]
+    audit.check("cancel", "blocked", reason, doc=document)
+    audit.settle("blocked", reason, next_action)
+    if sent:
+        previous = json.loads(draft["result"]) if draft["result"] else {}
+        status = (previous.get("explanation") or {}).get("facts", {}).get("bank_status_id")
+        if status == 17020:
+            message = "Документ ранее принят в симуляции."
+        elif draft["state"] in {"processing", "uncertain"}:
+            message = "Платёж уже передан на обработку."
+        else:
+            message = "Документ уже обработан."
+        message += " Текущий запрос отмены не изменил его состояние."
+    else:
+        message = "Активного превью для отмены нет."
+    if document:
+        audit.facts["document_id"] = document
+        message += f" Документ {document}."
+    return {"message": message, "state": "cancel_unavailable", "version": draft["version"],
+            "document_id": document}
+
+
 def decide(db, s, bank, version, confirm):
     audit = bank.audit
     draft = db.execute("""SELECT * FROM drafts WHERE version=? AND session_id=? AND client_id=? AND account=?""",
@@ -314,6 +340,8 @@ def decide(db, s, bank, version, confirm):
     explain_snapshot(audit, snapshot)
     audit.facts["selection_rule"] = ("Реквизиты сверены со справочником и профилем при подготовке версии." if is_new
                                      else "Реквизиты взяты из исходного документа, сохранённого в показанной версии.")
+    if not confirm and draft["state"] != "pending":
+        return cancel_closed(draft, audit)
     if draft["state"] in {"processing", "uncertain"}:
         with db:
             audit.check("preview_version")

@@ -161,13 +161,15 @@ def analyze(rows, account, start, end):
         return result
 
     current = balance
+    points = [{"date": as_of.isoformat(), "balance_minor": current}]
     for day, amount in sorted(timeline.items()):
         current -= amount
+        points.append({"date": day.isoformat(), "balance_minor": current, "expense_minor": amount})
         if current < 0 and not result["deficit_date"]:
             result["deficit_date"] = day.isoformat()
     result.update(
         status=("no_regular" if not regular else "deficit" if current < 0 else "exact" if current == 0 else "enough"),
-        expected_minor=balance-current, remaining_minor=current,
+        expected_minor=balance-current, remaining_minor=current, points=points,
         calculation="Текущий баланс − сумма оценок регулярных списаний в будущем периоде.",
         limitations=["Модель требует минимум три наблюдения и может пропустить редкие или недавно изменившиеся расходы."] +
                     (["Повторяемость не выявлена. Нулевая оценка регулярных расходов оставляет возможные расходы вне расчёта."]

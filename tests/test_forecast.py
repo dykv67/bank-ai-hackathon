@@ -97,6 +97,14 @@ class ForecastHTTPTest(DemoServices, unittest.TestCase):
         self.assertEqual(series["monthly"]["projected_dates"], ["2026-12-12"])
         self.assertEqual(series["weekly"]["projected_dates"], ["2026-12-08", "2026-12-15", "2026-12-22", "2026-12-29"])
         self.assertEqual(series["weekly"]["observations"][-1]["document_ids"], ["w5a", "w5b"])
+        self.assertEqual(response["points"], [
+            {"date": "2026-12-01", "balance_minor": 200000},
+            {"date": "2026-12-08", "expense_minor": 10000, "balance_minor": 190000},
+            {"date": "2026-12-12", "expense_minor": 51500, "balance_minor": 138500},
+            {"date": "2026-12-15", "expense_minor": 10000, "balance_minor": 128500},
+            {"date": "2026-12-22", "expense_minor": 10000, "balance_minor": 118500},
+            {"date": "2026-12-29", "expense_minor": 10000, "balance_minor": 108500},
+        ])
         self.assertEqual(self.sql("SELECT count(*) FROM write_calls"), [(0,)])
         with closing(sqlite3.connect(self.folder / "assistant.sqlite")) as assistant:
             self.assertGreaterEqual(assistant.execute("SELECT count(*) FROM events WHERE route LIKE '%account-history'")
