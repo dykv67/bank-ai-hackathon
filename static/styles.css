@@ -337,3 +337,14 @@ dialog::backdrop { background: #14251bb0; }
     .assistant-avatar { margin-right: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } .voice-button[aria-pressed="true"] { animation: none; } }
+
+.confirmation-fields { display: grid; gap: 9px; margin-top: 12px; }
+.confirmation-fields input { min-height: 48px; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--control-radius); color: var(--ink); background: var(--bg); font-size: 1.15rem; letter-spacing: .3em; }
+#code-status { color: var(--muted); font-size: .85rem; }
+#notifications-toggle { position: relative; }
+#notification-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; top: 8px; right: 8px; background: var(--accent); }
+.notification-code { font-size: 1.65rem; font-variant-numeric: tabular-nums; letter-spacing: .22em; }
+@media (max-width: 365px) {
+    body.chat-active .assistant-header > .assistant-avatar { display: none; }
+    body.chat-active .topbar-actions .icon-button { width: 38px; }
+}

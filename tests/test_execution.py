@@ -6,7 +6,7 @@ from contextlib import closing
 from http.cookiejar import CookieJar
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-from service_support import DemoServices
+from service_support import authorize_payment, DemoServices
 
 
 class ExecutedPaymentTest(DemoServices, unittest.TestCase):
@@ -33,7 +33,7 @@ class ExecutedPaymentTest(DemoServices, unittest.TestCase):
         preview = self.chat("Север Снаб")["preview"]
         self.assertEqual(preview["details"]["amount_minor"], 248050)
 
-        reply = self.chat("да", preview["version"])
+        reply = authorize_payment(self.url, self.browser, preview["version"])
         self.assertEqual(reply["state"], "complete")
         self.assertIn("Исполнен", reply["message"])
         self.assertIn("списана", reply["message"])

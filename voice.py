@@ -1,15 +1,19 @@
-"""Offline Russian speech recognition used when a browser's Web Speech API is unavailable."""
+"""Offline Russian speech recognition for consented local PCM recordings."""
 import json
 import os
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from threading import Lock
+from tempfile import TemporaryDirectory
 
 MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip"
 ROOT = Path(__file__).parent / "model"
 DEFAULT_MODEL = ROOT / "local" / "vosk-ru"
 SAMPLE_RATE = 16000
 _model = None
+_recognition = Lock()
+MAX_SECONDS = 20
 
 
 class VoiceUnavailable(RuntimeError):
@@ -26,16 +30,24 @@ def download(directory=None):
     if (target / "am").is_dir() and (target / "conf").is_dir():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    archive = target.with_suffix(".zip")
-    urllib.request.urlretrieve(MODEL_URL, archive)
-    with zipfile.ZipFile(archive) as bundle:
-        bundle.extractall(target.parent)
-    extracted = target.parent / Path(MODEL_URL).stem
-    if extracted != target:
+    with TemporaryDirectory(dir=target.parent) as folder:
+        temporary = Path(folder)
+        archive = temporary / "model.zip"
+        urllib.request.urlretrieve(MODEL_URL, archive)
+        prefix = Path(MODEL_URL).stem
+        with zipfile.ZipFile(archive) as bundle:
+            members = bundle.infolist()
+            if sum(member.file_size for member in members) > 250 * 1024 * 1024:
+                raise VoiceUnavailable("Архив модели превышает допустимый размер.")
+            for member in members:
+                path = PurePosixPath(member.filename)
+                if (not path.parts or path.parts[0] != prefix or ".." in path.parts
+                        or "\\" in member.filename or (member.external_attr >> 16) & 0o170000 == 0o120000):
+                    raise VoiceUnavailable("Архив модели содержит недопустимый путь.")
+            bundle.extractall(temporary)
         if target.exists():
-            raise VoiceUnavailable(f"Не удалось заменить каталог модели: {target}")
-        extracted.rename(target)
-    archive.unlink(missing_ok=True)
+            raise VoiceUnavailable("Каталог модели уже существует. Проверьте его содержимое.")
+        (temporary / prefix).rename(target)
     return target
 
 
@@ -54,7 +66,10 @@ def load_model():
     except ImportError as error:
         raise VoiceUnavailable("Установите зависимость vosk из requirements.txt.") from error
     SetLogLevel(-1)
-    _model = Model(model_path(directory))
+    try:
+        _model = Model(model_path(directory))
+    except (RuntimeError, ValueError, OSError) as error:
+        raise VoiceUnavailable("Локальная модель распознавания повреждена или недоступна.") from error
     return _model
 
 
@@ -78,15 +93,25 @@ def transcribe(pcm):
     """Transcribe signed 16-bit little-endian mono PCM at 16 kHz."""
     if not pcm:
         return ""
+    if len(pcm) % 2 or len(pcm) > SAMPLE_RATE * 2 * MAX_SECONDS:
+        raise ValueError("Требуется монофоническая запись PCM S16LE 16 кГц, до 20 секунд.")
+    if not _recognition.acquire(blocking=False):
+        raise VoiceUnavailable("Распознавание занято. Повторите позже.")
     try:
-        from vosk import KaldiRecognizer
-    except ImportError as error:
-        raise VoiceUnavailable("Установите зависимость vosk из requirements.txt.") from error
-    recognizer = KaldiRecognizer(load_model(), SAMPLE_RATE)
-    recognizer.SetWords(False)
-    completed = recognizer.AcceptWaveform(bytes(pcm))
-    payload = recognizer.Result() if completed else recognizer.FinalResult()
-    return str(json.loads(payload).get("text", "")).strip()
+        try:
+            from vosk import KaldiRecognizer
+        except ImportError as error:
+            raise VoiceUnavailable("Установите зависимость vosk из requirements.txt.") from error
+        recognizer = KaldiRecognizer(load_model(), SAMPLE_RATE)
+        recognizer.SetWords(False)
+        pieces = []
+        for start in range(0, len(pcm), 8000):
+            if recognizer.AcceptWaveform(pcm[start:start + 8000]):
+                pieces.append(json.loads(recognizer.Result()).get("text", ""))
+        pieces.append(json.loads(recognizer.FinalResult()).get("text", ""))
+        return " ".join(filter(None, pieces))[:200]
+    finally:
+        _recognition.release()
 
 
 def main():

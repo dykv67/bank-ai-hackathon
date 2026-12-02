@@ -19,6 +19,10 @@ from audit import Audit
 from model.intent import VERSION as MODEL_VERSION, load
 from model.requests import (EARLIER, FORECAST_WHY, SUPPORT, Intent, PaymentQuery, forecast_horizon,
                             forecast_period_reply, normalize, parse_message)
+import time
+
+import business
+import confirmation
 from forecast import MAX_HORIZON, analyze, history
 from bank_client import MOCK_API_URL, Bank, BankError, display_document
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
@@ -72,13 +76,22 @@ def health():
 
 @app.post("/api/voice")
 async def voice_input(request: Request):
+    cookie = request.cookies.get("bank_demo_session", "")
+    with closing(connect("assistant")) as db:
+        alive = db.execute("SELECT 1 FROM sessions WHERE id=? AND expires>?", (cookie, time.time())).fetchone()
+    if not alive:
+        raise HTTPException(401, "Откройте сеанс приложения перед голосовым вводом.")
     audio = await request.body()
+    if len(audio) % 2:
+        raise HTTPException(422, "Требуется PCM S16LE 16 кГц.")
     if len(audio) < 3200:
         return {"text": ""}
     try:
         text = await run_in_threadpool(transcribe, audio)
     except VoiceUnavailable as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     return {"text": text}
 
 
@@ -137,6 +150,54 @@ class ChatReply(BaseModel):
     explanation: dict | None = None
     explanation_details: bool = False
     can_recheck: bool = False
+    analysis: dict | None = None
+
+
+class CodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    context: Context
+    version: str = Field(pattern=r"^[a-f0-9]{32}$")
+    resend: bool = False
+
+
+class CodeVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    context: Context
+    version: str = Field(pattern=r"^[a-f0-9]{32}$")
+    challenge: str = Field(pattern=r"^[a-f0-9]{32}$")
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+@app.post("/api/payment-confirmation/request")
+def request_payment_code(body: CodeRequest, request: Request, response: Response):
+    with conversation(request, response) as (db, session):
+        validate_context(db, session, body.context)
+        result = confirmation.issue(db, session, body.version, body.resend)
+        with db:
+            Audit(db, session).record("payment_code", state="completed", reason="challenge_requested")
+        return result
+
+
+@app.get("/api/notifications")
+def payment_notifications(request: Request, response: Response):
+    with conversation(request, response) as (db, session):
+        return confirmation.notification(db, session)
+
+
+@app.post("/api/payment-confirmation/verify")
+def verify_payment_code(body: CodeVerification, request: Request, response: Response):
+    with conversation(request, response) as (db, session):
+        validate_context(db, session, body.context)
+        error = confirmation.verify(db, session, body.version, body.challenge, body.code)
+        if error:
+            with db:
+                Audit(db, session).record("payment_code", state="blocked", reason="challenge_rejected")
+            return JSONResponse({"detail": error}, status_code=409)
+        audit = Audit(db, session, MODEL_VERSION)
+        bank = Bank(db, session["client_id"], body.version, audit)
+        reply = decide(db, session, bank, body.version, True, authorization=(body.challenge, body.code))
+        return {"result": ChatReply(**remember_explanation(db, session, audit, reply),
+                    can_recheck=unresolved(db, session) is not None).model_dump()}
 
 
 @app.get("/", include_in_schema=False)
@@ -643,10 +704,95 @@ def explain_turn(db, session, *, previous_forecast=False):
     return reply
 
 
+def resolve_business(db, session, bank, scenario, message):
+    audit = bank.audit
+    pending = (json.loads(session["query"]) if scenario == session["intent"] == "what_if"
+               and session["query"] else [])
+    calendar_request = json.loads(session["query"]) if session["intent"] == "autopilot" and session["query"] else None
+    with db:
+        invalidate(db, session, audit, "changed_intent")
+    result = None
+    try:
+        account = bank.get("/account-balance", accountNumber=session["account"])
+        if account["client_id"] != session["client_id"] or account["number"] != session["account"]:
+            raise BankError("Контекст счёта не совпал.")
+        beginning, records = history(bank, account)
+        rows = list(records)
+        if scenario == "pulse":
+            result = business.pulse(rows, account, beginning, message)
+            answer = f'За период в «Пульсе бизнеса» учтено операций: {result["current"]["count"]}.'
+        elif scenario in {"autopilot", "autopilot_prepare"}:
+            calendar_request = calendar_request if scenario == "autopilot_prepare" else message
+            calendar = business.autopilot(rows, account, beginning, calendar_request or "")
+            if scenario == "autopilot_prepare":
+                return prepare_planned_payment(db, session, bank, calendar)
+            result = calendar
+            answer = (f'В календаре ожидаемых регулярных списаний: {len(result["events"])}. '
+                      "Даты рассчитаны по исполненной истории.")
+        else:
+            events = business.scenario_event(message, account, pending)
+            result = business.what_if(rows, account, beginning, events)
+            pending = events
+            if result["scenario_minor"] is None:
+                answer = "Сценарий сохранён. Истории пока недостаточно для численного сравнения."
+            else:
+                change = result["difference_minor"]
+                direction = "больше" if change > 0 else "меньше"
+                answer = ("Гипотетические изменения не меняют баланс банка. "
+                          + (f"Остаток по сценарию {direction} базового на {abs(change) / 100:.2f} {account['currency']}."
+                             if change else "Остатки базового прогноза и сценария совпадают."))
+        audit.facts.update(account=session["account"], currency=account["currency"],
+                           balance_minor=account["balance_minor"])
+        if scenario == "what_if" and result["scenario_minor"] is not None:
+            audit.summary = (f"Источники — баланс и исполненная история выбранного счёта. "
+                             f"К базовому прогнозу добавлены гипотетические поступления "
+                             f"({result['incoming_minor']} в минорных единицах) и вычтены гипотетические расходы "
+                             f"({result['outgoing_minor']} в минорных единицах).")
+        audit.check("business_calculation")
+    except BankError:
+        answer = "Не удалось получить баланс или историю выбранного счёта. Повторите расчёт позже."
+        audit.settle("error", "api_error")
+    except (ValueError, KeyError, TypeError, OverflowError) as error:
+        answer = str(error) if isinstance(error, ValueError) else "Не удалось проверить параметры расчёта."
+        audit.settle("needs_clarification", "invalid_parameters")
+    with db:
+        db.execute("UPDATE sessions SET intent=?,query=?,explanation=? WHERE id=?",
+                   (scenario, json.dumps(pending) if scenario == "what_if" else
+                    json.dumps(calendar_request) if scenario == "autopilot" else None, answer, session["id"]))
+    return {"message": answer, "analysis": {"kind": scenario, **result} if result is not None else None}
+
+
+def prepare_planned_payment(db, session, bank, calendar):
+    events = calendar["events"]
+    if not events or len(events[0]["source_ids"]) != 1 or (len(events) > 1 and events[1]["date"] == events[0]["date"]):
+        raise ValueError("Ближайший расход не определяется однозначно. Укажите поставщика и сумму обычным запросом.")
+    event = events[0]
+    source_id = event["source_ids"][0]
+    if not IDENTIFIER.fullmatch(source_id):
+        raise ValueError("Не удалось проверить исходную операцию.")
+    source = bank.get("/documents/" + source_id)
+    matches = bank.get("/counterparties", name=source["unp"])
+    if len(matches) != 1 or source["amount_minor"] != event["amount_minor"]:
+        raise ValueError("Сумма оценки или реквизиты требуют уточнения. Подготовьте новый платёж вручную.")
+    snapshot = make_snapshot(source, matches[0], bank.get(), session["account"])
+    key = business.plan_key(session["client_id"], session["account"], event, source["counterparty_id"])
+    if (db.execute("SELECT 1 FROM planned_payment_claims WHERE plan_key=?", (key,)).fetchone()
+            or business.recent_candidate_exists(bank, snapshot)):
+        raise ValueError("По этому расходу уже есть похожая оплата или подтверждение. Проверьте историю.")
+    snapshot["planned"] = {"key": key, "date": event["date"]}
+    reply = save_preview(db, session, bank, snapshot)
+    if "preview" in reply:
+        reply["message"] = "Превью ближайшего расхода из календаря. Для отправки потребуется код."
+    return reply
+
+
 @app.post("/api/chat", response_model=ChatReply)
 def chat(body: ChatRequest, request: Request, response: Response):
     with conversation(request, response) as (db, s):
         validate_context(db, s, body.context)
+        if ((s["version"] and re.fullmatch(r"[0-9]{6}", body.message)) or
+                re.search(r"\bкод\D{0,15}[0-9]{6}\b", body.message, re.IGNORECASE)):
+            return {"message": "Введите одноразовый код только в форме подтверждения.", "version": s["version"]}
         previous = s["intent"] or ""
         command = parse_message(body.message, request.app.state.classifier, payment_slots=previous == Intent.NEW)
         text = normalize(body.message)
@@ -666,13 +812,14 @@ def chat(body: ChatRequest, request: Request, response: Response):
         contextual = (earlier or forecast_followup or command.reference or
                       not command.explicit and (supplier_pending or previous == Intent.NEW or
                                                 bool(s["query"] and command.query.filters())))
-        scenario = intent
+        analysis_intent = business.intent(text, previous)
+        scenario = analysis_intent or intent
         if forecast_followup:
             scenario = Intent.FORECAST
         elif earlier:
             scenario = Intent.SEARCH
-        elif intent in (Intent.CONFIRM, Intent.ACCOUNT) or (
-                intent == Intent.CANCEL and (body.version or s["version"])):
+        elif not analysis_intent and (intent in (Intent.CONFIRM, Intent.ACCOUNT) or (
+                intent == Intent.CANCEL and (body.version or s["version"]))):
             scenario = Intent.REPEAT
         elif intent == Intent.CANCEL:
             scenario = previous
@@ -686,7 +833,11 @@ def chat(body: ChatRequest, request: Request, response: Response):
         bank = Bank(db, s["client_id"], uuid4().hex, audit)
         with db:
             audit.check("intent", "needs_clarification" if audit.scenario == "other" else "completed")
-        reply = handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pending)
+        if analysis_intent and not POLICY_OVERRIDE.search(text):
+            audit.begin(analysis_intent)
+            reply = resolve_business(db, s, bank, analysis_intent, body.message)
+        else:
+            reply = handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pending)
         return {**remember_explanation(db, s, audit, reply), "can_recheck": unresolved(db, s) is not None}
 
 

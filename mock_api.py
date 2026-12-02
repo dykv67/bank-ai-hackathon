@@ -355,29 +355,26 @@ async def fill(client_id: str, doc_id: str, body: Details, request: Request):
 async def sign(client_id: str, doc_id: str, request: Request,
                x_idempotency_key: str = Header(pattern=r"^[a-f0-9]{32}-sign$")):
     db = request.app.state.db
-    doc = get_doc(db, client_id, doc_id)
-    if doc["sign_key"] == x_idempotency_key:
-        return public_doc(doc)
-    if doc["status_id"] != 20:
-        raise HTTPException(409)
     status = request.app.state.sign_status
-    if status == EXECUTED_STATUS:
-        account = db.execute("SELECT balance_minor FROM accounts WHERE number=? AND currency=?",
-                             (doc["payer_account"], doc["currency"])).fetchone()
-        if not account or account["balance_minor"] < doc["amount_minor"]:
-            raise HTTPException(409, "Недостаточно средств для исполнения в симуляции")
-        executed_at = datetime.now(ZoneInfo("Europe/Minsk")).replace(microsecond=0).isoformat()
-        with db:
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        doc = get_doc(db, client_id, doc_id)
+        if doc["sign_key"] == x_idempotency_key:
+            return public_doc(doc)
+        amount = doc["amount_minor"]
+        if doc["status_id"] != 20 or type(amount) is not int or not 0 < amount <= MAX_AMOUNT_MINOR:
+            raise HTTPException(409)
+        payer = account(db, client_id, doc["payer_account"])
+        if payer["currency"] != doc["currency"]:
+            raise HTTPException(409)
+        executed_at = None
+        if status == EXECUTED_STATUS:
             debited = db.execute("""UPDATE accounts SET balance_minor=balance_minor-?
-                WHERE number=? AND currency=? AND balance_minor>=?""",
-                                 (doc["amount_minor"], doc["payer_account"], doc["currency"],
-                                  doc["amount_minor"])).rowcount
+                WHERE client_id=? AND number=? AND currency=? AND balance_minor>=?""",
+                                 (amount, client_id, doc["payer_account"], doc["currency"], amount)).rowcount
             if debited != 1:
                 raise HTTPException(409, "Недостаточно средств для исполнения в симуляции")
-            db.execute("""UPDATE documents SET status_id=?, sign_key=?, executed_at=?
-                WHERE id=?""", (status, x_idempotency_key, executed_at, doc_id))
-    else:
-        with db:
-            db.execute("UPDATE documents SET status_id=?, sign_key=? WHERE id=?",
-                       (status, x_idempotency_key, doc_id))
-    return public_doc(get_doc(db, client_id, doc_id))
+            executed_at = datetime.now(ZoneInfo("Europe/Minsk")).replace(microsecond=0).isoformat()
+        db.execute("UPDATE documents SET status_id=?, sign_key=?, executed_at=? WHERE id=?",
+                   (status, x_idempotency_key, executed_at, doc_id))
+        return public_doc(get_doc(db, client_id, doc_id))

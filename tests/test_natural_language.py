@@ -8,7 +8,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from model.intent import train
 from model.requests import Intent, parse_message
-from service_support import DemoServices
+from service_support import authorize_payment, DemoServices
 
 
 class ParserTest(unittest.TestCase):
@@ -97,7 +97,7 @@ class NaturalLanguageChatTest(DemoServices, unittest.TestCase):
         other_session = build_opener(HTTPCookieProcessor(CookieJar()))
         self.assertEqual(self.chat("да", preview["version"], other_session)["state"], "stale")
         self.assertEqual(self.writes(), self.before)
-        result = self.chat("Подтвердить в симуляции", preview["version"])
+        result = authorize_payment(self.url, self.browser, preview["version"])
         self.assertEqual(result["state"], "complete")
         self.assertEqual(self.writes(), self.before + 3)
 

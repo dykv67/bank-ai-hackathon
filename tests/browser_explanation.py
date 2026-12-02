@@ -7,6 +7,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from browser_confirmation import enter_code
 from service_support import cleanup_temporary, start_service
 
 
@@ -34,7 +35,7 @@ def exercise(page, url):
     expect(preview).not_to_contain_text("HTTP 201")
     preview.get_by_text("Маршруты mock API", exact=True).click()
     expect(preview.get_by_text("GET /api/v1/clients/{id}/counterparties", exact=True)).to_be_visible()
-    confirm = page.get_by_role("button", name="Подтвердить в симуляции")
+    confirm = page.get_by_role("button", name="Получить код")
     help_result = send("Почему требуется подтверждение?")
     expect(help_result).to_have_attribute("open", "")
     expect(confirm).to_be_enabled()
@@ -72,7 +73,7 @@ def verify_fill_error(page, url):
     field = page.locator("#message")
     field.fill("Повтори платёж Север Снаб")
     field.press("Enter")
-    page.get_by_role("button", name="Подтвердить в симуляции").click()
+    enter_code(page).click()
     expect(page.get_by_text("Шаг «заполнение» прерван.", exact=False)).to_be_visible()
     breakdown = page.locator(".explanation").last
     breakdown.locator(":scope > summary").click()
@@ -88,7 +89,7 @@ def verify_completed_payment(page, url):
     field = page.locator("#message")
     field.fill("Переведи 480 BYN Север Снаб. Назначение: Демонстрация")
     field.press("Enter")
-    page.get_by_role("button", name="Подтвердить в симуляции").click()
+    enter_code(page).click()
     expect(page.get_by_text("Исполнение пока не подтверждено", exact=False)).to_be_visible()
     field.fill("Отмена")
     field.press("Enter")

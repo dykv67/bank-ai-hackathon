@@ -1,4 +1,5 @@
 """Start real HTTP services on ephemeral loopback ports on Windows and Linux."""
+import json
 import os
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,3 +85,26 @@ def cleanup_temporary(folder):
             if getattr(error, "winerror", None) != 32 or attempt == 4:
                 raise
             time.sleep(.1 * (attempt + 1))
+
+def payment_authorization(url, browser, version):
+    with browser.open(url + "/api/workspace", timeout=10) as response:
+        context = json.load(response)["context"]
+    request = Request(url + "/api/payment-confirmation/request",
+                      json.dumps({"context": context, "version": version}).encode(),
+                      {"Content-Type": "application/json"})
+    with browser.open(request, timeout=10) as response:
+        challenge = json.load(response)["challenge"]
+    with browser.open(url + "/api/notifications", timeout=10) as response:
+        code = json.load(response)["notification"]["code"]
+    return {"context": context, "version": version, "challenge": challenge, "code": code}
+
+
+def verify_authorization(url, browser, authorization):
+    request = Request(url + "/api/payment-confirmation/verify", json.dumps(authorization).encode(),
+                      {"Content-Type": "application/json"})
+    with browser.open(request, timeout=10) as response:
+        return json.load(response)["result"]
+
+
+def authorize_payment(url, browser, version):
+    return verify_authorization(url, browser, payment_authorization(url, browser, version))

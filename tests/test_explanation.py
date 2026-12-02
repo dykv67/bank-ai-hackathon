@@ -14,11 +14,12 @@ from urllib.request import urlopen
 from audit import Audit
 from bank_client import Bank, BankError
 from generate_demo import generate
-from service_support import DemoServices, cleanup_temporary, start_service
+from service_support import authorize_payment, DemoServices, cleanup_temporary, start_service
 from storage import connect
 from test_forecast import prepare_history
 from test_stage32 import browser, post
 from workflow import decide, initialize
+import confirmation
 
 
 def sql(folder, database, statement, params=()):
@@ -115,7 +116,7 @@ class ExplanationHTTPTest(DemoServices, unittest.TestCase):
 
     def test_confirmed_trace_matches_audit_and_bank(self):
         version = self.preview()["preview"]["version"]
-        reply = self.chat("да", version)
+        reply = authorize_payment(self.url, self.http, version)
         explanation = reply["explanation"]
         doc = reply["document_id"]
         self.assertEqual(self.calls(explanation), [("GET", 200)] * 3 + [
@@ -159,7 +160,7 @@ class ExplanationHTTPTest(DemoServices, unittest.TestCase):
         version = self.preview()["preview"]["version"]
         self.bank_sql("UPDATE documents SET amount_minor=11111 WHERE id='DEMO-PAY-002'")
         self.addCleanup(self.bank_sql, "UPDATE documents SET amount_minor=248050 WHERE id='DEMO-PAY-002'")
-        response = self.chat("да", version)
+        response = authorize_payment(self.url, self.http, version)
         self.assertNotEqual(response["preview"]["version"], version)
         self.assertEqual(response["explanation"]["reason"], "changed_details")
         self.assertEqual(response["explanation"]["facts"]["amount_minor"], 11111)
@@ -173,7 +174,7 @@ class ExplanationHTTPTest(DemoServices, unittest.TestCase):
         post(self.url, self.http, "/api/context", client_id="demo", account="DEMO-BYN-1003")
         self.preview()
         version = self.chat("Использовать выбранный счёт")["preview"]["version"]
-        details = self.chat("да", version)["explanation"]
+        details = authorize_payment(self.url, self.http, version)["explanation"]
         self.assertEqual(details["reason"], "insufficient_balance")
         self.assertEqual(tuple(details["facts"][k] for k in ("amount_minor", "balance_minor", "shortfall_minor")),
                          (248050, 15000, 233050))
@@ -194,7 +195,7 @@ class ExplanationHTTPTest(DemoServices, unittest.TestCase):
         self.bank_sql("""CREATE TRIGGER audit_fill BEFORE UPDATE OF purpose ON documents
                        BEGIN SELECT RAISE(ABORT,'raw-private-error'); END""")
         self.addCleanup(self.bank_sql, "DROP TRIGGER audit_fill")
-        error = self.chat("да", version)["explanation"]
+        error = authorize_payment(self.url, self.http, version)["explanation"]
         self.assertEqual(self.calls(error)[-3:], [("POST", 201), ("PATCH", 500), ("GET", 200)])
         sign = next(s for s in error["steps"] if s["label"] == "Запрос на имитацию подписания")
         self.assertEqual(sign["state"], "skipped")
@@ -225,10 +226,12 @@ class ExplanationHTTPTest(DemoServices, unittest.TestCase):
 
         with patch.dict(os.environ, BANK_DEMO_DIR=str(self.folder)), closing(connect("assistant")) as db:
             session = db.execute("SELECT * FROM sessions WHERE version=?", (version,)).fetchone()
+            issue = confirmation.issue(db, session, version, False)
+            code = confirmation.notification(db, session)["notification"]["code"]
             bank = Bank(db, session["client_id"], "test-run", Audit(db, session))
             with patch("bank_client.MOCK_API_URL", f"http://127.0.0.1:{port}"), patch(
                     "bank_client.urlopen", side_effect=drop_create_response):
-                reply = decide(db, session, bank, version, True)
+                reply = decide(db, session, bank, version, True, authorization=(issue["challenge"], code))
 
         detail = reply["explanation"]
         self.assertEqual((reply["state"], detail["reason"]), ("uncertain", "unconfirmed_write"))
