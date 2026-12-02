@@ -880,11 +880,13 @@ const nativeVoiceErrors = {
 function voiceMessage(message = "", error = false, timeout = 0) {
     if (!voiceStatus) return;
     clearTimeout(voiceTimer);
+    const visible = Boolean(message);
+    const changed = voiceStatus.hidden === visible || voiceStatus.textContent !== message;
     voiceStatus.textContent = message;
-    voiceStatus.hidden = !message;
-    voiceStatus.classList.toggle("error", Boolean(message) && error);
-    queueComposerLayout();
-    if (message && timeout) voiceTimer = setTimeout(() => voiceMessage(), timeout);
+    voiceStatus.hidden = !visible;
+    voiceStatus.classList.toggle("error", visible && error);
+    if (changed) queueComposerLayout();
+    if (visible && timeout) voiceTimer = setTimeout(() => voiceMessage(), timeout);
 }
 
 function voiceDraft(value) {
