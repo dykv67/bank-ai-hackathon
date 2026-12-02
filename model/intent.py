@@ -13,7 +13,7 @@ from model.features import features
 ROOT = Path(__file__).parent
 ARTIFACT = ROOT / "local" / "intent.json"
 DATASET = ROOT / "examples.tsv"
-VERSION = 3
+VERSION = 4
 
 
 def dataset_hash():
@@ -97,8 +97,9 @@ def train():
     for epochs in (8, 18):
         model = fit(training, epochs)
         scored = [(expected, *model.scores(text)) for expected, text in validation]
-        for threshold in (.25, .30, .35, .40, .45):
-            for margin in (.055, .09, .125):
+        # Preserve the prior release's confidence and separation floors.
+        for threshold in (.35, .40, .45):
+            for margin in (.125, .16, .20):
                 answers = {text: (label if score >= threshold and gap >= margin else "other",
                                   score < threshold or gap < margin)
                            for (_, text), (_, label, score, gap) in zip(validation, scored)}
