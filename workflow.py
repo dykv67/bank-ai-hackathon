@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from audit import BANK_DISPLAY, DEFAULT_API_STEPS, migrate
 from bank_client import BankError, display_document
 from mock_api import DEFAULT_ACCOUNT, DEMO_CLIENT_ID, EXECUTED_STATUS, PAYMENT_TYPE
 from storage import connect
@@ -37,9 +38,13 @@ def initialize():
         if "bank_status_id" not in {row["name"] for row in db.execute("PRAGMA table_info(events)")}:
             db.execute("ALTER TABLE events ADD COLUMN bank_status_id INTEGER")
         session_columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-        for column in ("query", "last_document_id", "forecast_result", "forecast_attempt"):
+        for column in ("query", "last_document_id", "forecast_result", "forecast_attempt",
+                       "audit_chain", "last_explanation", "successful_forecast_explanation"):
             if column not in session_columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
+        if "audit_chain" not in {row["name"] for row in db.execute("PRAGMA table_info(drafts)")}:
+            db.execute("ALTER TABLE drafts ADD COLUMN audit_chain TEXT")
+        migrate(db)
 
 
 @contextmanager
@@ -57,10 +62,12 @@ def conversation(request, response):
         yield db, s
 
 
-def invalidate(db, s):
-    db.execute("UPDATE drafts SET state='stale' WHERE session_id=? AND state='pending'", (s["id"],))
+def invalidate(db, s, audit=None, reason="new_request"):
+    closed = db.execute("UPDATE drafts SET state='stale' WHERE session_id=? AND state='pending'", (s["id"],))
+    if closed.rowcount and audit:
+        audit.check("preview_invalidated", "blocked", reason, version=s["version"])
     db.execute("""UPDATE sessions SET intent=NULL,version=NULL,explanation=NULL,query=NULL,forecast_result=NULL,
-                  forecast_attempt=NULL
+                  forecast_attempt=NULL,audit_chain=NULL,last_explanation=NULL,successful_forecast_explanation=NULL
                   WHERE id=?""", (s["id"],))
 
 
@@ -91,25 +98,70 @@ def make_snapshot(document, supplier, profile, account_number, source_account=No
 
 
 def save_preview(db, s, bank, snapshot):
-    version = bank.run_id
+    version = uuid4().hex
+    audit = bank.audit
+    audit.preview_version = version
     explanation = f'Источник — {snapshot["source"]}. Счета сверены с профилем и справочником. Ожидаю подтверждения.'
     with db:
-        invalidate(db, s)
-        db.execute("""INSERT INTO drafts(version,session_id,client_id,account,snapshot,expires,state)
-                      VALUES(?,?,?,?,?,?,'pending')""",
-                   (version, s["id"], s["client_id"], s["account"], json.dumps(snapshot), time.time() + 600))
+        invalidate(db, s, audit, "replaced")
+        db.execute("""INSERT INTO drafts(version,session_id,client_id,account,snapshot,expires,state,audit_chain)
+                      VALUES(?,?,?,?,?,?,'pending',?)""",
+                   (version, s["id"], s["client_id"], s["account"], json.dumps(snapshot), time.time() + 600,
+                    audit.chain_id))
         db.execute("UPDATE sessions SET version=?,explanation=?,last_document_id=? WHERE id=?",
                    (version, explanation, snapshot["source_id"], s["id"]))
+        audit.check("preview_created", "awaiting_confirmation", doc=snapshot["source_id"])
+    explain_snapshot(audit, snapshot)
+    audit.facts["confirmation"] = ("Решение привязано к этой версии, чтобы в банк попали проверенные вами реквизиты. "
+                                   "Превью действует 10 минут.")
+    audit.facts["pending_checks"] = "После подтверждения сервер заново проверит реквизиты, принадлежность счёта и остаток."
+    audit.summary = explanation + " Запросов записи в банк не было."
+    audit.settle("awaiting_confirmation", "confirmation_required", "Сверьте реквизиты, затем подтвердите или отмените.")
     return {"message": "Проверьте реквизиты повторного платежа.", "preview": {**snapshot, "version": version}}
 
 
-def decision_event(db, version, action, source):
-    db.execute("""INSERT INTO events(run_id,request_id,event,outcome,document_id)
-                VALUES(?,?,?,?,?)""", (version, uuid4().hex, action, "recorded", source))
+def explain_snapshot(audit, snapshot):
+    details = snapshot["details"]
+    audit.facts.update(source_document=snapshot["source_id"], source="Локальный mock API",
+                       supplier=details["supplier"], purpose=details["purpose"], account=details["payer_account"],
+                       amount_minor=details["amount_minor"], currency=details["currency"])
 
 
-def finish(db, draft, state, message, explanation, doc_id=None):
-    reply = {"message": message, "version": draft["version"], "state": state, "document_id": doc_id}
+def finish(db, bank, draft, state, message, explanation, doc_id=None, *, status=None, reason=None):
+    audit = bank.audit
+    states = {"complete": "completed", "stopped": "error", "uncertain": "uncertain",
+              "cancelled": "cancelled", "expired": "blocked", "blocked": "blocked"}
+    outcome = states[state]
+    if status == 32:
+        outcome, reason = "blocked", "bank_rejected"
+    elif status == 31 and state == "complete":
+        outcome, reason = "awaiting_signature", "second_signature_required"
+    elif status == 17020 and state == "complete":
+        outcome = "bank_accepted"
+    elif status not in (17020, EXECUTED_STATUS) and state == "complete":
+        outcome, reason = "uncertain", "unknown_bank_status"
+    next_action = {
+        "uncertain": "Проверьте статус документа. Повторное создание может привести к дублю.",
+        "stopped": "Проверьте фактический статус документа в «Операциях» перед новым запросом.",
+        "expired": "Запросите новое превью и отдельно проверьте реквизиты.",
+        "blocked": message,
+    }.get(state)
+    if outcome == "awaiting_signature":
+        next_action = "Проверьте статус в «Операциях». Для документа требуется дополнительная подпись."
+    elif reason == "bank_rejected":
+        next_action = "Посмотрите статус и причину отказа в «Операциях»."
+    audit.settle(outcome, reason, next_action)
+    if doc_id:
+        audit.facts["document_id"] = doc_id
+    if status in BANK_DISPLAY:
+        audit.facts.update(bank_status=BANK_DISPLAY[status], bank_status_id=status)
+    if state in {"complete", "stopped", "uncertain"}:
+        audit.check("bank_result", outcome, reason, doc_id, status)
+    if state in {"blocked", "expired", "cancelled", "stopped"}:
+        executed = {row["stage"] for row in db.execute("SELECT stage FROM events WHERE turn_id=?", (audit.turn_id,))}
+        audit.skipped.extend(DEFAULT_API_STEPS[step] for step in ("create", "fill", "sign") if step not in executed)
+    reply = {"message": message, "version": draft["version"], "state": state, "document_id": doc_id,
+             "explanation": audit.project(explanation)}
     with db:
         db.execute("UPDATE drafts SET state=?,result=?,document_id=? WHERE version=?",
                    (state, json.dumps(reply), doc_id, draft["version"]))
@@ -129,11 +181,13 @@ def describe_confirmation(snapshot):
 
 def reconcile(db, bank, draft, snapshot, step, doc_id, lost_response=False):
     # A missing response does not imply a failed bank write. Resolve using reads only.
+    status = None
     try:
         doc = (bank.get(f"/documents/{doc_id}") if doc_id else
                bank.get(f'/created/{draft["version"]}-create'))
         doc = display_document(doc)
         doc_id = doc["id"]
+        status = doc["status_id"]
         message = f'Шаг «{step}» прерван. Документ {doc_id}. Mock API сообщает статус «{doc["status"]}».'
         if doc.get("note"):
             message += " " + doc["note"]
@@ -141,31 +195,52 @@ def reconcile(db, bank, draft, snapshot, step, doc_id, lost_response=False):
         if lost_response and doc["status_id"] in (10, 20):
             state = "uncertain"
             message += " Статус не подтверждён: ответ на запрос записи потерян."
-    except BankError:
+    except (BankError, KeyError, TypeError):
         message = f'Шаг «{step}» прерван. Статус не подтверждён.'
         state = "uncertain"
-    return finish(db, draft, state, message, describe_confirmation(snapshot) + " " + message, doc_id)
+    confirmed = db.execute("SELECT 1 FROM events WHERE run_id=? AND event='confirm' LIMIT 1",
+                           (draft["version"],)).fetchone()
+    explanation = describe_confirmation(snapshot) if confirmed else "Проверен результат ранее начатой попытки."
+    return finish(db, bank, draft, state, message, explanation + " " + message, doc_id,
+                  status=status, reason="unconfirmed_write" if state == "uncertain" else "chain_stopped")
 
 
 def decide(db, s, bank, version, confirm):
+    audit = bank.audit
     draft = db.execute("""SELECT * FROM drafts WHERE version=? AND session_id=? AND client_id=? AND account=?""",
                        (version, s["id"], s["client_id"], s["account"])).fetchone()
+    audit.begin("repeat", draft["audit_chain"] if draft else s["audit_chain"])
     if not draft or version != s["version"] or draft["state"] == "stale":
+        audit.check("preview_version", "blocked", "stale_preview", version=draft["version"] if draft else None)
+        audit.settle("blocked", "stale_preview", "Запросите актуальное превью. Записи по этому запросу не было.")
         return {"message": STALE, "state": "stale"}
     bank.run_id = version
+    audit.preview_version = version
     snapshot = json.loads(draft["snapshot"])
+    explain_snapshot(audit, snapshot)
+    audit.facts["selection_rule"] = "Реквизиты взяты из исходного документа, сохранённого в показанной версии."
     if draft["state"] in {"processing", "uncertain"}:
+        with db:
+            audit.check("preview_version")
+        audit.facts["status_check_only"] = "В этом запросе проверен результат уже начатой попытки через чтение."
         return reconcile(db, bank, draft, snapshot, "проверка результата", draft["document_id"], True)
     if draft["result"]:
+        audit.check("preview_version", "skipped", "decision_already_recorded")
+        audit.settle("skipped", "decision_already_recorded")
         return json.loads(draft["result"])
     if draft["expires"] <= time.time():
-        return finish(db, draft, "expired", STALE, "Срок подтверждения превью истёк.")
+        audit.check("preview_version", "blocked", "expired_preview")
+        return finish(db, bank, draft, "expired", STALE, "Срок подтверждения превью истёк.", reason="expired_preview")
+    with db:
+        audit.check("preview_version")
     if not confirm:
         with db:
-            decision_event(db, version, "cancel", snapshot["source_id"])
-            return finish(db, draft, "cancelled", "Повтор платежа отменён.",
+            audit.record("cancel", run_id=version, stage="cancel", state="cancelled", outcome="recorded",
+                         doc=snapshot["source_id"])
+            return finish(db, bank, draft, "cancelled", "Повтор платежа отменён.",
                           f'Источник — {snapshot["source"]}. Вы отменили повтор. Вызовов записи не было.')
 
+    audit.facts["decision_received"] = "Пользователь подтвердил показанную версию. Перед записью требуется сверка."
     details = snapshot["details"]
     try:
         doc = bank.get(f'/documents/{snapshot["source_id"]}')
@@ -175,35 +250,52 @@ def decide(db, s, bank, version, confirm):
             raise ValueError("Реквизиты изменились.")
         revised = make_snapshot(doc, suppliers[0], profile, s["account"], snapshot.get("source_account", s["account"]))
         if revised != snapshot:
-            bank.run_id = uuid4().hex
+            audit.check("revalidate", "blocked", "changed_details", doc=snapshot["source_id"])
             reply = save_preview(db, s, bank, revised)
+            audit.facts.pop("decision_received")
+            audit.settle("awaiting_confirmation", "changed_details", "Проверьте изменения и подтвердите новую версию.")
             reply["message"] = "Реквизиты изменились. Проверьте новое превью и подтвердите отдельно."
+            audit.summary = reply["message"] + " " + audit.summary
             return reply
     except BankError:
+        audit.check("revalidate", "blocked", "api_error")
         message = "Не удалось проверить реквизиты и актуальный остаток. Повторите проверку позже."
-        return finish(db, draft, "blocked", message, message)
+        return finish(db, bank, draft, "blocked", message, message, reason="api_error")
     except (ValueError, KeyError, TypeError):
-        return finish(db, draft, "blocked", "Не удалось подтвердить актуальность реквизитов. Запросите новое превью.",
-                      "Сверка с источником или справочником не прошла. Повтор остановлен до создания документа.")
+        audit.check("revalidate", "blocked", "changed_details")
+        return finish(db, bank, draft, "blocked", "Не удалось подтвердить актуальность реквизитов. Запросите новое превью.",
+                      "Сверка с источником или справочником не прошла. Повтор остановлен до создания документа.",
+                      reason="changed_details")
+    audit.check("revalidate", doc=snapshot["source_id"])
 
     payer = next(a for a in profile["accounts"] if a["number"] == s["account"])
     balance = payer.get("balance_minor")
     if type(balance) is not int:
+        audit.check("balance_check", "blocked", "balance_unavailable")
         message = "Не удалось проверить остаток. Обновите данные счёта и запросите повтор."
-        return finish(db, draft, "blocked", message, message)
+        return finish(db, bank, draft, "blocked", message, message, reason="balance_unavailable")
+    audit.facts["balance_minor"] = balance
     if balance < details["amount_minor"]:
+        shortfall = details["amount_minor"] - balance
+        audit.facts["shortfall_minor"] = shortfall
+        audit.check("balance_check", "blocked", "insufficient_balance")
         def amount(minor):
             return f"{Decimal(minor).scaleb(-2):.2f}".replace(".", ",") + " " + details["currency"]
         message = (f"Недостаточно средств. Платёж {amount(details['amount_minor'])}, "
-                   f"остаток {amount(balance)}. Выберите другой счёт на главной или пополните баланс.")
-        return finish(db, draft, "blocked", message, message)
+                   f"остаток {amount(balance)}, не хватает {amount(shortfall)}. "
+                   "Выберите другой счёт на главной или пополните баланс.")
+        return finish(db, bank, draft, "blocked", message, message, reason="insufficient_balance")
+    audit.check("balance_check")
 
     with db:
         claimed = db.execute("""UPDATE drafts SET state='processing'
             WHERE version=? AND state='pending' AND expires>?""", (version, time.time())).rowcount
         if not claimed:
+            audit.check("preview_version", "blocked", "stale_preview")
+            audit.settle("blocked", "stale_preview", "Запросите новое превью.")
             return {"message": STALE, "state": "stale"}
-        decision_event(db, version, "confirm", snapshot["source_id"])
+        audit.record("confirm", run_id=version, stage="confirm", state="completed", outcome="recorded",
+                     doc=snapshot["source_id"])
     # The confirmation and immutable snapshot are now durable before the first POST.
     doc_id = None
     step = "создание"
@@ -220,8 +312,12 @@ def decide(db, s, bank, version, confirm):
         bank.call("PATCH", route, body=details)
         step = "сверка"
         canonical = bank.get(route)
-        if (canonical["id"] != doc_id or canonical["status_id"] != 20 or canonical["doc_type"] != PAYMENT_TYPE
-                or any(canonical[k] != v for k, v in details.items())):
+        matches = (canonical["id"] == doc_id and canonical["status_id"] == 20
+                   and canonical["doc_type"] == PAYMENT_TYPE and all(canonical[k] == v for k, v in details.items()))
+        with db:
+            audit.check("verify_document", "completed" if matches else "blocked",
+                        None if matches else "document_mismatch", doc=doc_id)
+        if not matches:
             raise ValueError("document mismatch")
         step = "имитация подписания"
         signed = bank.call("POST", route + "/sign", key=version + "-sign")
@@ -234,4 +330,5 @@ def decide(db, s, bank, version, confirm):
     except (BankError, ValueError, KeyError, TypeError) as error:
         return reconcile(db, bank, draft, snapshot, step, doc_id,
                          isinstance(error, BankError) and error.lost_response)
-    return finish(db, draft, "complete", message, describe_confirmation(snapshot) + " " + message, doc_id)
+    return finish(db, bank, draft, "complete", message, describe_confirmation(snapshot) + " " + message, doc_id,
+                  status=signed["status_id"])

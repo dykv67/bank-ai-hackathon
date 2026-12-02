@@ -91,11 +91,18 @@ def analyze(rows, account, start, end):
     balance = account["balance_minor"]
     spent = defaultdict(dict)
     dates = set()
+    coverage = {"executed": 0, "incoming": 0, "unattributed_outgoing": 0, "eligible_expenses": 0}
     for row in rows:
+        coverage["executed"] += 1
         day = row["day"]
         dates.add(day)
-        if row["direction"] != "out" or not row["counterparty_id"]:
+        if row["direction"] != "out":
+            coverage["incoming"] += 1
             continue
+        if not row["counterparty_id"]:
+            coverage["unattributed_outgoing"] += 1
+            continue
+        coverage["eligible_expenses"] += 1
         key = (row["counterparty_id"], row["category"] or "Без категории")
         days = spent[key]
         total, previous = days.get(day, (0, []))
@@ -136,8 +143,17 @@ def analyze(rows, account, start, end):
         "account_number": account["number"], "account_title": account["title"],
         "currency": account["currency"], "balance_minor": balance,
         "expected_minor": None, "remaining_minor": None, "deficit_date": None,
-        "regular": regular, "assumptions": ASSUMPTIONS,
+        "regular": regular, "assumptions": ASSUMPTIONS, "coverage": coverage,
+        "method": [
+            "Списания одного контрагента и категории за день складываются в одно наблюдение.",
+            "Для серии нужно минимум три наблюдения, два перехода без пропуска цикла и покрытие от 75% дат группы.",
+            "Допуск по датам для недели, месяца и квартала — 2, 4 и 7 дней. Допуск суммы — 25% от нижней медианы группы.",
+            "Сумма будущего списания — нижняя медиана до трёх последних наблюдений серии.",
+        ],
     }
+    coverage["used_expenses"] = sum(len(point["document_ids"])
+                                    for series in regular for point in series["observations"])
+    coverage["expenses_outside_series"] = coverage["eligible_expenses"] - coverage["used_expenses"]
     if not dates or (not regular and (len(dates) < 3 or (max(dates) - min(dates)).days < MIN_SPAN)):
         result.update(status="insufficient_history" if dates else "no_history",
                       calculation="Для численного прогноза требуется больше исполненных наблюдений.",
