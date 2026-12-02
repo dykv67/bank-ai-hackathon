@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f5f6ef">
+    <title>Форма · Бизнес-банк</title>
+    <link rel="icon" href="/static/icons/forma.png" type="image/png">
+    <link rel="stylesheet" href="/static/styles.css">
+    <script defer src="/static/chat.js"></script>
+</head>
+<body>
+<header class="topbar">
+    <div class="topbar-content">
+        <a class="brand" href="#home" aria-label="Форма. Главная">
+            <img src="/static/icons/forma.png" alt="" width="44" height="44">
+            <span><strong>Форма</strong><small>Бизнес-банк</small></span>
+        </a>
+        <div class="assistant-header">
+            <span class="assistant-avatar"><i class="icon i-spark" aria-hidden="true"></i></span>
+            <div class="assistant-identity">
+                <h1>Помощник</h1>
+                <button id="chat-account" class="chat-account" type="button" disabled>
+                    <span id="chat-account-caption">Выбрать профиль и счёт</span>
+                    <small id="chat-account-currency"></small>
+                    <i class="icon i-chevron" aria-hidden="true"></i>
+                </button>
+            </div>
+        </div>
+        <div class="topbar-actions">
+            <span class="badge" aria-label="Демо · Симуляция"><span class="badge-dot"></span> Демо<span class="badge-detail"> · Симуляция</span></span>
+            <button type="button" class="icon-button" id="settings-toggle" aria-label="Настройки"><i class="icon i-settings" aria-hidden="true"></i></button>
+        </div>
+    </div>
+</header>
+<div class="layout">
+    <nav class="tabs" aria-label="Разделы банка">
+        <a href="#home"><i class="icon i-home" aria-hidden="true"></i><span>Главная</span></a>
+        <a href="#assistant"><i class="icon i-spark" aria-hidden="true"></i><span>Помощник</span></a>
+        <a href="#operations"><i class="icon i-history" aria-hidden="true"></i><span>Операции</span></a>
+    </nav>
+    <main>
+        <div id="notice" role="status" hidden></div>
+        <section id="home">
+            <div class="page-heading home-heading">
+                <div><p class="eyebrow" id="home-profile">Рабочий профиль</p><h1 id="greeting">Главная</h1></div>
+                <span class="avatar" id="avatar" aria-hidden="true">Ф</span>
+            </div>
+            <div class="dashboard">
+                <section class="balance-card" aria-label="Баланс выбранного счёта">
+                    <div class="balance-top"><span><i class="icon i-card" aria-hidden="true"></i> Доступный баланс</span></div>
+                    <strong id="balance" class="balance-value">Загрузка…</strong>
+                    <div class="balance-footer">
+                        <span id="account-caption"></span>
+                        <button class="balance-switch" id="switch-account" type="button" aria-label="Переключить счёт"><i class="icon i-repeat" aria-hidden="true"></i></button>
+                    </div>
+                </section>
+                <section class="quick-actions" aria-label="Быстрые действия">
+                    <button type="button" data-prompt="Переведи денег"><span><i class="icon i-plus" aria-hidden="true"></i></span>Новый платёж</button>
+                    <button type="button" data-prompt="Повтори последний платёж поставщику"><span><i class="icon i-repeat" aria-hidden="true"></i></span>Повтор платежа</button>
+                    <button type="button" data-prompt="Хватит ли денег до конца месяца?"><span><i class="icon i-trend" aria-hidden="true"></i></span>Прогноз остатка</button>
+                </section>
+                <section class="assistant-entry">
+                    <i class="icon i-spark" aria-hidden="true"></i>
+                    <div><h2>Помощник</h2><p>Найдёт платёж, подготовит перевод или рассчитает остаток.</p></div>
+                    <a class="primary-link" href="#assistant">Открыть помощника <i class="icon i-arrow" aria-hidden="true"></i></a>
+                </section>
+            </div>
+            <section class="recent-section">
+                <div class="section-heading"><h2>Недавние операции</h2><a href="#operations">Все операции <i class="icon i-arrow" aria-hidden="true"></i></a></div>
+                <div id="recent" aria-live="polite"></div>
+            </section>
+        </section>
+        <section id="operations" hidden>
+            <div class="page-heading"><div><p class="eyebrow">Движение средств</p><h1>Операции</h1><p class="context"></p></div></div>
+            <div id="history" aria-live="polite"></div>
+        </section>
+        <section id="assistant" hidden>
+            <section class="chat" aria-label="Чат помощника">
+                <div class="conversation" role="log" aria-label="История сообщений" tabindex="0">
+                    <section class="chat-start" id="chat-start" aria-labelledby="chat-start-title">
+                        <span class="assistant-avatar"><i class="icon i-spark" aria-hidden="true"></i></span>
+                        <h2 id="chat-start-title">Чем помочь?</h2>
+                        <p>Выберите задачу или напишите свой запрос.</p>
+                        <div class="starter-prompts">
+                            <button class="example" data-prompt="Найди последний платёж поставщику" type="button"><i class="icon i-history" aria-hidden="true"></i> Найти платёж</button>
+                            <button class="example" data-prompt="Переведи денег" type="button"><i class="icon i-plus" aria-hidden="true"></i> Новый платёж</button>
+                            <button class="example" data-prompt="Хватит ли денег до конца месяца?" type="button"><i class="icon i-trend" aria-hidden="true"></i> Прогноз</button>
+                        </div>
+                    </section>
+                </div>
+                <div class="composer">
+                    <button id="review-status" class="example status-action" type="button" hidden>Проверить статус платежа</button>
+                    <form id="message-form">
+                        <button class="icon-button" id="prompt-menu" type="button" aria-label="Быстрые действия" aria-haspopup="dialog"><i class="icon i-plus" aria-hidden="true"></i></button>
+                        <label class="sr-only" for="message">Сообщение</label>
+                        <textarea id="message" rows="1" maxlength="200" placeholder="Напишите сообщение" autocomplete="off" enterkeyhint="send" required></textarea>
+                        <button class="send composer-send" type="submit" aria-label="Отправить"><i class="icon i-send" aria-hidden="true"></i></button>
+                    </form>
+                </div>
+            </section>
+        </section>
+    </main>
+</div>
+<dialog id="settings" aria-labelledby="settings-title">
+    <div class="section-heading"><h2 id="settings-title">Настройки</h2><button class="icon-button" id="settings-close" type="button" aria-label="Закрыть настройки"><i class="icon i-close" aria-hidden="true"></i></button></div>
+    <div class="setting-fields">
+        <fieldset>
+            <legend>Рабочее пространство</legend>
+            <label for="profile">Профиль предпринимателя</label>
+            <select id="profile" disabled></select>
+            <label for="account">Банковский счёт</label>
+            <select id="account" disabled></select>
+        </fieldset>
+        <fieldset>
+            <legend>Приложение</legend>
+            <label for="theme">Оформление</label>
+            <select id="theme"><option value="light">Светлое</option><option value="dark">Тёмное</option><option value="auto">Как в системе</option></select>
+            <a href="/mobile/settings" class="secondary connection-link" id="native-settings" hidden><i class="icon i-signal" aria-hidden="true"></i> Настройки подключения</a>
+        </fieldset>
+        <p class="simulation-note"><strong>Демо · Симуляция</strong><br>Используются учебные данные и демонстрационный банк.</p>
+    </div>
+</dialog>
+<dialog id="prompts" aria-labelledby="prompts-title">
+    <div class="section-heading"><h2 id="prompts-title">Быстрые действия</h2><button class="icon-button" id="prompts-close" type="button" aria-label="Закрыть быстрые действия"><i class="icon i-close" aria-hidden="true"></i></button></div>
+    <div class="prompt-options">
+        <button class="example" type="button" data-prompt="Найди последний платёж поставщику"><i class="icon i-history" aria-hidden="true"></i> Найти платёж</button>
+        <button class="example" type="button" data-prompt="Повтори последний платёж поставщику"><i class="icon i-repeat" aria-hidden="true"></i> Повторить платёж</button>
+        <button class="example" type="button" data-prompt="Переведи денег"><i class="icon i-plus" aria-hidden="true"></i> Новый платёж</button>
+        <button class="example" type="button" data-prompt="Хватит ли денег до конца месяца?"><i class="icon i-trend" aria-hidden="true"></i> Прогноз</button>
+        <button class="example" type="button" data-prompt="Почему?"><i class="icon i-spark" aria-hidden="true"></i> Объяснить результат</button>
+    </div>
+</dialog>
+</body>
+</html>
