@@ -9,10 +9,13 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Bundle;
+import android.os.Build;
+import android.graphics.Bitmap;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -33,7 +36,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Locale;
+import java.util.Set;
 import java.util.Map;
 import org.json.JSONObject;
 
@@ -43,7 +46,7 @@ public final class BankActivity extends Activity {
     private static final String SETTINGS = "/mobile/settings";
     private static final int MIC_REQUEST = 41;
     private static final String CSP = "default-src 'self'; connect-src 'self'; object-src 'none'; "
-            + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+            + "base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; child-src 'none'; form-action 'self'";
     private AssetManager assets;
     private WebView web;
     private LinearLayout root;
@@ -52,8 +55,11 @@ public final class BankActivity extends Activity {
     private boolean clearHistory;
     private SpeechRecognizer speech;
     private TextToSpeech tts;
-    private boolean ttsReady;
-    private String pendingSpeech;
+    private volatile boolean ttsReady;
+    private boolean foreground;
+    private boolean permissionInFlight;
+    private String activeMic;
+    private Voice localVoice;
 
     static String localOrigin(String value) {
         URI uri = URI.create(value.trim());
@@ -121,6 +127,7 @@ public final class BankActivity extends Activity {
                 headers.put("X-Content-Type-Options", "nosniff");
                 headers.put("Referrer-Policy", "no-referrer");
                 headers.put("X-Frame-Options", "DENY");
+                headers.put("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
                 return new WebResourceResponse(type, type.equals("image/png") ? null : "UTF-8",
                         200, "OK", headers, assets.open(asset));
             } catch (IOException error) {
@@ -174,6 +181,10 @@ public final class BankActivity extends Activity {
             @Override public void onReceivedSslError(WebView w, SslErrorHandler handler, SslError error) {
                 handler.cancel();
             }
+            @Override public void onPageStarted(WebView w, String url, Bitmap favicon) {
+                cancelVoice(false);
+                stopSpeechOutput();
+            }
             @Override public void onPageFinished(WebView w, String url) {
                 if (clearHistory && url.equals(origin + SHELL)) {
                     clearHistory = false;
@@ -184,32 +195,59 @@ public final class BankActivity extends Activity {
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
         web.addJavascriptInterface(new VoiceBridge(), "FormaVoice");
-        speech = SpeechRecognizer.createSpeechRecognizer(this);
-        speech.setRecognitionListener(new VoiceListener());
-        tts = new TextToSpeech(this, status -> {
-            if (status != TextToSpeech.SUCCESS) return;
-            int language = tts.setLanguage(new Locale("ru", "RU"));
-            ttsReady = language != TextToSpeech.LANG_MISSING_DATA
-                    && language != TextToSpeech.LANG_NOT_SUPPORTED;
-            if (ttsReady && pendingSpeech != null) {
-                tts.speak(pendingSpeech, TextToSpeech.QUEUE_FLUSH, null, "assistant-reply");
-                pendingSpeech = null;
+        // Only installed embedded Russian voices; no network fallback.
+        tts = new TextToSpeech(this, status -> web.post(() -> {
+            if (status != TextToSpeech.SUCCESS || tts == null || isDestroyed()) return;
+            try {
+                Set<Voice> voices = tts.getVoices();
+                if (voices == null) return;
+                for (Voice voice : voices) {
+                    if ("ru".equals(voice.getLocale().getLanguage()) && !voice.isNetworkConnectionRequired()
+                            && (voice.getFeatures() == null ||
+                                !voice.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
+                            && tts.setVoice(voice) == TextToSpeech.SUCCESS) {
+                        localVoice = voice;
+                        ttsReady = true;
+                        break;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                ttsReady = false;
             }
-        });
+            emitVoice("support", null, null);
+        }));
         web.loadUrl(origin + SHELL);
+    }
+
+    private boolean voiceAllowed() {
+        if (!foreground || settingsView != null || web == null || isFinishing() || isDestroyed()) return false;
+        String url = web.getUrl();
+        if (url == null) return false;
+        Uri uri = Uri.parse(url);
+        return sameOrigin(uri) && SHELL.equals(uri.getEncodedPath()) && uri.getEncodedQuery() == null;
+    }
+
+    private boolean localRecognitionAvailable() {
+        return Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
     }
 
     private final class VoiceBridge {
         @JavascriptInterface public boolean available() {
-            return SpeechRecognizer.isRecognitionAvailable(BankActivity.this);
+            try { return localRecognitionAvailable(); }
+            catch (RuntimeException error) { return false; }
         }
 
-        @JavascriptInterface public void start() {
-            runOnUiThread(BankActivity.this::startVoice);
+        @JavascriptInterface public boolean canSpeak() { return ttsReady; }
+
+        @JavascriptInterface public void start(String id) {
+            if (id == null || !id.matches("[0-9]{1,10}")) return;
+            runOnUiThread(() -> startVoice(id));
         }
 
-        @JavascriptInterface public void stop() {
-            runOnUiThread(BankActivity.this::stopVoice);
+        @JavascriptInterface public void stop(String id) {
+            runOnUiThread(() -> {
+                if (id != null && id.equals(activeMic)) cancelVoice(false);
+            });
         }
 
         @JavascriptInterface public void speak(String text) {
@@ -217,54 +255,50 @@ public final class BankActivity extends Activity {
         }
 
         @JavascriptInterface public void stopSpeaking() {
-            runOnUiThread(() -> {
-                if (tts != null) tts.stop();
-            });
+            runOnUiThread(BankActivity.this::stopSpeechOutput);
         }
     }
 
     private final class VoiceListener implements RecognitionListener {
+        private final String id;
+        VoiceListener(String id) { this.id = id; }
+        private boolean current() { return id.equals(activeMic) && voiceAllowed(); }
         @Override public void onReadyForSpeech(Bundle params) {
-            emitVoice("start", null);
+            if (current()) emitVoice("start", id, null);
         }
-
         @Override public void onBeginningOfSpeech() {}
-
         @Override public void onRmsChanged(float rms) {}
-
         @Override public void onBufferReceived(byte[] buffer) {}
-
         @Override public void onEndOfSpeech() {}
-
         @Override public void onError(int error) {
-            emitVoice("error", voiceErrorCode(error));
+            if (!current()) return;
+            cancelVoice(false);
+            emitVoice("error", id, voiceErrorCode(error));
         }
-
         @Override public void onResults(Bundle results) {
-            emitVoice("result", bestMatch(results));
+            if (!current()) return;
+            String value = bestMatch(results);
+            cancelVoice(false);
+            emitVoice("result", id, value);
         }
-
         @Override public void onPartialResults(Bundle partialResults) {
-            String text = bestMatch(partialResults);
-            if (text != null) emitVoice("partial", text);
+            if (current()) emitVoice("partial", id, bestMatch(partialResults));
         }
-
         @Override public void onEvent(int eventType, Bundle params) {}
     }
 
     private static String bestMatch(Bundle results) {
         ArrayList<String> matches = results == null ? null
                 : results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        return matches == null || matches.isEmpty() ? "" : matches.get(0);
+        if (matches == null || matches.isEmpty() || matches.get(0) == null) return "";
+        String value = matches.get(0);
+        return value.substring(0, Math.min(value.length(), 1000));
     }
 
     private static String voiceErrorCode(int error) {
         switch (error) {
             case SpeechRecognizer.ERROR_AUDIO: return "audio-capture";
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS: return "not-allowed";
-            case SpeechRecognizer.ERROR_NETWORK:
-            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
-            case SpeechRecognizer.ERROR_SERVER: return "network";
             case SpeechRecognizer.ERROR_NO_MATCH:
             case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "no-speech";
             case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
@@ -273,69 +307,102 @@ public final class BankActivity extends Activity {
         }
     }
 
-    private void emitVoice(String type, String value) {
+    private void emitVoice(String type, String id, String value) {
+        if (!voiceAllowed()) return;
         try {
             JSONObject event = new JSONObject();
             event.put("type", type);
+            if (id != null) event.put("id", id);
             if ("error".equals(type)) event.put("code", value == null ? "unavailable" : value);
             else if (value != null) event.put("text", value);
-            final String script = "window.formaVoiceEvent && window.formaVoiceEvent(" + event + ");";
-            runOnUiThread(() -> web.evaluateJavascript(script, null));
+            String json = event.toString().replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+            web.evaluateJavascript("window.formaVoiceEvent && window.formaVoiceEvent(" + json + ");", null);
         } catch (Exception ignored) {
-            // A failed voice event must not stop the WebView.
+            // Voice failure cannot issue a banking operation.
         }
     }
 
-    private void startVoice() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            emitVoice("error", "unavailable");
-            return;
-        }
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
-            return;
-        }
-        if (speech == null) {
-            speech = SpeechRecognizer.createSpeechRecognizer(this);
-            speech.setRecognitionListener(new VoiceListener());
-        }
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ru-RU");
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+    private void startVoice(String id) {
+        if (!voiceAllowed()) return;
         try {
+            if (!localRecognitionAvailable()) {
+                emitVoice("error", id, "unavailable");
+                return;
+            }
+            if (activeMic != null || permissionInFlight) {
+                emitVoice("error", id, "busy");
+                return;
+            }
+            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                emitVoice("error", id, "not-allowed");
+                permissionInFlight = true;
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
+                return;
+            }
+            activeMic = id;
+            speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+            speech.setRecognitionListener(new VoiceListener(id));
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             speech.startListening(intent);
         } catch (RuntimeException error) {
-            emitVoice("error", "busy");
+            permissionInFlight = false;
+            cancelVoice(false);
+            emitVoice("error", id, "unavailable");
         }
     }
 
-    private void stopVoice() {
-        if (speech == null) return;
-        try {
-            speech.stopListening();
-        } catch (RuntimeException ignored) {
-            // The recognizer may already be idle.
+    private void cancelVoice(boolean notify) {
+        String id = activeMic;
+        activeMic = null;
+        SpeechRecognizer previous = speech;
+        speech = null;
+        if (previous != null) {
+            try { previous.cancel(); } catch (RuntimeException ignored) {}
+            try { previous.destroy(); } catch (RuntimeException ignored) {}
+        }
+        if (notify && id != null) emitVoice("error", id, "cancelled");
+    }
+
+    private void stopSpeechOutput() {
+        if (tts != null) {
+            try { tts.stop(); } catch (RuntimeException ignored) {}
         }
     }
 
     private void speakText(String text) {
-        if (text == null || text.trim().isEmpty()) return;
-        if (!ttsReady || tts == null) {
-            pendingSpeech = text;
-            return;
-        }
-        tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, null, "assistant-reply");
+        if (!voiceAllowed() || activeMic != null || permissionInFlight || !ttsReady ||
+                tts == null || localVoice == null || text == null || text.length() > 1500 || text.trim().isEmpty()) return;
+        try {
+            Voice current = tts.getVoice();
+            if (current == null || !current.equals(localVoice) || current.isNetworkConnectionRequired()) return;
+            tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, null, "assistant-reply");
+        } catch (RuntimeException ignored) {}
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode != MIC_REQUEST) return;
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startVoice();
-        else emitVoice("error", "not-allowed");
+        permissionInFlight = false;
+        // A new explicit tap is required after permission. Never auto-start recording.
+        emitVoice("support", null, null);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        emitVoice("support", null, null);
+    }
+
+    @Override protected void onPause() {
+        cancelVoice(true);
+        stopSpeechOutput();
+        foreground = false;
+        super.onPause();
     }
 
     private int dp(int value) {
@@ -344,6 +411,8 @@ public final class BankActivity extends Activity {
 
     private void configure() {
         if (settingsView != null) return;
+        cancelVoice(true);
+        stopSpeechOutput();
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setGravity(Gravity.TOP);
@@ -400,10 +469,9 @@ public final class BankActivity extends Activity {
     }
 
     @Override public void onDestroy() {
-        if (speech != null) {
-            speech.destroy();
-            speech = null;
-        }
+        cancelVoice(false);
+        ttsReady = false;
+        if (web != null) web.removeJavascriptInterface("FormaVoice");
         if (tts != null) {
             tts.stop();
             tts.shutdown();
