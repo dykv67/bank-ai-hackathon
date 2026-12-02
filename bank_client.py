@@ -29,6 +29,8 @@ def display_document(doc):
     if doc["status_id"] == 17020:
         doc["status"] = "Принят в симуляции"
         doc["note"] = "Документ принят. Исполнение пока не подтверждено."
+    elif doc["status_id"] == 17041:
+        doc["note"] = "Документ исполнен. Сумма списана со счёта."
     elif doc["status_id"] == 32:
         doc["note"] = "Отклонено правилом тестового банка."
     return doc

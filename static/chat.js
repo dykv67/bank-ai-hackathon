@@ -511,6 +511,7 @@ async function send(message, version = activeVersion, recheck = false, draft = n
             invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
         }
+        if (reply.document_id) await refreshBalance();
         if (decisionUncertain && recheck) decisionUncertain = false;
         notice();
     } catch (error) {
@@ -569,6 +570,17 @@ function showContext(data) {
     $("#greeting").textContent = "Здравствуйте, " + name.split(/\s+/)[0];
     $("#avatar").textContent = name.split(/\s+/).slice(0, 2).map(part => part[0]).join("");
     document.querySelectorAll(".context").forEach(node => node.textContent = profile.name + " · " + context.account);
+}
+
+async function refreshBalance() {
+    try {
+        const data = await api("/api/workspace");
+        if (context && data.context.client_id === context.client_id && data.context.account === context.account) {
+            showContext(data);
+        }
+    } catch (_) {
+        // The payment result is already shown. A failed balance refresh must not hide it.
+    }
 }
 
 async function changeSelection(selection) {
