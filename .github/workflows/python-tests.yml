@@ -17,7 +17,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: '0'
-      BANK_TEST_DIAGNOSTICS: ${{ runner.temp }}/bank-test-diagnostics
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +25,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
       - run: python -B -m unittest discover -s tests -v
+        env:
+          BANK_TEST_DIAGNOSTICS: ${{ runner.temp }}/bank-test-diagnostics
       - run: python -B -m model.intent evaluate
       - run: python -B -m model.final_evaluation
       - uses: actions/upload-artifact@v4
