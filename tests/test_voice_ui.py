@@ -15,10 +15,18 @@ class VoiceUiTest(unittest.TestCase):
         self.assertIn("SpeechRecognition", script)
         self.assertIn("speechSynthesis", script)
         self.assertIn("window.formaVoiceEvent", script)
+        self.assertIn("MediaRecorder", script)
+        self.assertIn("OfflineAudioContext", script)
+        self.assertIn("/api/voice", script)
         self.assertIn(".voice-button", styles)
         self.assertIn(".voice-status", styles)
         guard = (ROOT / "security.py").read_text(encoding="utf-8")
         self.assertIn("microphone=(self)", guard)
+        self.assertIn("MAX_VOICE_BODY", guard)
+        app = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn('@app.post("/api/voice")', app)
+        self.assertIn("transcribe", app)
+        self.assertTrue((ROOT / "voice.py").is_file())
 
     def test_android_shell_bridges_system_speech(self):
         manifest = (ROOT / "android" / "AndroidManifest.xml").read_text(encoding="utf-8")

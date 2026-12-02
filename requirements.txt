@@ -1,3 +1,4 @@
 fastapi==0.141.1
 uvicorn==0.52.1
+vosk==0.3.45
 tzdata==2026.6; sys_platform == "win32"

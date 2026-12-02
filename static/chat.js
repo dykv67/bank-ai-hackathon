@@ -29,13 +29,21 @@ try {
     if (window.FormaVoice && typeof window.FormaVoice.start === "function") nativeVoice = window.FormaVoice;
 } catch (_) { /* The Android bridge is optional. */ }
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-const recognitionSupported = Boolean(nativeVoice || SpeechRecognition);
+const recordingSupported = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+const recognitionSupported = Boolean(nativeVoice || SpeechRecognition || recordingSupported);
 const synthesisSupported = Boolean(nativeVoice && typeof nativeVoice.speak === "function") || "speechSynthesis" in window;
+const VOICE_SAMPLE_RATE = 16000;
 let listenActive = false;
+let voiceStarting = false;
 let voiceCancelled = false;
 let voiceFinal = "";
 let voiceInterim = "";
 let voiceTimer = 0;
+let voiceFallbackBusy = false;
+let voiceStream = null;
+let voiceRecorder = null;
+let voiceChunks = [];
+let voiceRecordTimer = 0;
 let speakReplies = false;
 let voicePreference = null;
 try {
@@ -956,47 +964,186 @@ function speakReply(text) {
     if (chunk.trim()) say(chunk);
 }
 
-function finishRecognition() {
-    setVoiceListening(false);
-    if (voiceCancelled) return;
-    const text = (voiceFinal || voiceInterim).trim();
-    if (!text) {
-        voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 5000);
-        return;
-    }
-    setDraft(voiceDraft(text));
-    if (voicePreference === null && synthesisSupported) setSpeakReplies(true);
-    voiceMessage("Отправляю голосовой запрос…");
-    submitDraft();
+function recorderType() {
+    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== "function") return "";
+    return ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/webm", "audio/mp4"]
+        .find(type => MediaRecorder.isTypeSupported(type)) || "";
 }
 
-function stopRecognition(cancelled = true) {
+async function prepareMicrophone() {
+    if (nativeVoice) return true;
+    if (!recordingSupported) return true;
+    try {
+        voiceStream = await navigator.mediaDevices.getUserMedia({audio: true});
+    } catch (error) {
+        const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
+        voiceMessage(denied ? "Разрешите доступ к микрофону в настройках браузера."
+                            : "Микрофон не найден. Проверьте устройство.", true, 7000);
+        return false;
+    }
+    try {
+        const type = recorderType();
+        voiceRecorder = new MediaRecorder(voiceStream, type ? {mimeType: type} : undefined);
+        voiceChunks = [];
+        voiceRecorder.ondataavailable = event => {
+            if (event.data && event.data.size) voiceChunks.push(event.data);
+        };
+        voiceRecorder.start(200);
+        voiceRecordTimer = setTimeout(() => {
+            if (listenActive || voiceStarting) stopRecognition(false);
+        }, 25000);
+    } catch (_) {
+        voiceRecorder = null;
+    }
+    return true;
+}
+
+function stopRecording() {
+    const recorder = voiceRecorder;
+    const stream = voiceStream;
+    const chunks = voiceChunks;
+    voiceRecorder = null;
+    voiceStream = null;
+    voiceChunks = [];
+    if (voiceRecordTimer) {
+        clearTimeout(voiceRecordTimer);
+        voiceRecordTimer = 0;
+    }
+    return new Promise(resolve => {
+        const finish = () => {
+            if (stream) stream.getTracks().forEach(track => track.stop());
+            resolve(chunks.length ? new Blob(chunks, {type: (recorder && recorder.mimeType) || "audio/webm"}) : null);
+        };
+        if (!recorder || recorder.state === "inactive") {
+            finish();
+            return;
+        }
+        recorder.onstop = finish;
+        try { recorder.stop(); } catch (_) { finish(); }
+    });
+}
+
+function discardRecording() {
+    void stopRecording();
+}
+
+async function recordingPcm(blob) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!AudioContextClass || !OfflineContext) throw new Error("unsupported");
+    const context = new AudioContextClass();
+    let decoded;
+    try {
+        decoded = await context.decodeAudioData(await blob.arrayBuffer());
+    } finally {
+        if (context.close) await context.close();
+    }
+    const length = Math.ceil(decoded.duration * VOICE_SAMPLE_RATE);
+    if (!length) return new ArrayBuffer(0);
+    if (length > VOICE_SAMPLE_RATE * 30) throw new Error("too long");
+    const offline = new OfflineContext(1, length, VOICE_SAMPLE_RATE);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const samples = (await offline.startRendering()).getChannelData(0);
+    const pcm = new Int16Array(samples.length);
+    for (let index = 0; index < samples.length; index++) {
+        const sample = Math.max(-1, Math.min(1, samples[index]));
+        pcm[index] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    }
+    return pcm.buffer;
+}
+
+async function fallbackRecognition() {
+    if (voiceFallbackBusy) return;
+    voiceFallbackBusy = true;
+    try {
+        const blob = await stopRecording();
+        if (!blob || blob.size < 1200) {
+            voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
+            return;
+        }
+        voiceMessage("Распознаю запись…");
+        const pcm = await recordingPcm(blob);
+        if (pcm.byteLength < 4800) {
+            voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
+            return;
+        }
+        const response = await fetch("/api/voice", {
+            method: "POST",
+            headers: {"Content-Type": "application/octet-stream"},
+            body: pcm,
+        });
+        if (response.status === 503) {
+            voiceMessage("Локальное распознавание не настроено. Откройте чат в Chrome или приложении Форма.", true, 8000);
+            return;
+        }
+        if (!response.ok) throw new Error("voice");
+        const result = await response.json();
+        const text = voiceDraft(result.text || "");
+        if (!text) {
+            voiceMessage("Речь не распознана. Попробуйте ещё раз.", true, 6000);
+            return;
+        }
+        setDraft(text);
+        if (voicePreference === null && synthesisSupported) setSpeakReplies(true);
+        voiceMessage("Отправляю голосовой запрос…");
+        submitDraft();
+    } catch (_) {
+        voiceMessage("Не удалось распознать запись. Попробуйте ещё раз.", true, 7000);
+    } finally {
+        voiceFallbackBusy = false;
+    }
+}
+
+async function finishRecognition() {
+    setVoiceListening(false);
+    voiceStarting = false;
+    const text = (voiceFinal || voiceInterim).trim();
+    if (text) {
+        discardRecording();
+        setDraft(voiceDraft(text));
+        if (voicePreference === null && synthesisSupported) setSpeakReplies(true);
+        voiceMessage("Отправляю голосовой запрос…");
+        submitDraft();
+        return;
+    }
+    if (voiceCancelled) {
+        discardRecording();
+        return;
+    }
+    await fallbackRecognition();
+}
+
+function stopRecognition(cancelled = false) {
     voiceCancelled = cancelled;
     if (nativeVoice) {
         try { nativeVoice.stop(); } catch (_) { /* The service may already be stopped. */ }
         setVoiceListening(false);
-        finishRecognition();
+        void finishRecognition();
         return;
     }
     if (recognition) {
-        try { recognition.stop(); } catch (_) { setVoiceListening(false); }
+        try { recognition.stop(); } catch (_) { setVoiceListening(false); void finishRecognition(); }
     } else {
         setVoiceListening(false);
-        if (cancelled) voiceMessage();
+        void finishRecognition();
     }
 }
 
 let recognition = null;
-function startRecognition() {
+async function startRecognition() {
     if (!recognitionSupported) {
         voiceMessage("Этот браузер не поддерживает голосовой ввод. Откройте чат в Chrome или приложении Форма.", true);
         return;
     }
     if (listenActive) {
-        stopRecognition();
-        voiceMessage("Запись остановлена.", false, 2500);
+        stopRecognition(false);
+        voiceMessage("Останавливаю запись…");
         return;
     }
+    if (voiceStarting) return;
     if (busy || connecting || !context) {
         voiceMessage("Сначала дождитесь подключения к серверу.", true, 5000);
         return;
@@ -1005,6 +1152,12 @@ function startRecognition() {
     voiceFinal = "";
     voiceInterim = "";
     voiceCancelled = false;
+    voiceStarting = true;
+    voiceMessage("Проверяю микрофон…");
+    if (!(await prepareMicrophone())) {
+        voiceStarting = false;
+        return;
+    }
     voiceMessage("Слушаю… Говорите запрос.");
     if (nativeVoice) {
         setVoiceListening(true);
@@ -1012,6 +1165,13 @@ function startRecognition() {
             setVoiceListening(false);
             voiceMessage("Не удалось запустить микрофон.", true, 5000);
         }
+        voiceStarting = false;
+        return;
+    }
+    if (!SpeechRecognition) {
+        setVoiceListening(true);
+        voiceMessage("Слушаю… Нажмите микрофон ещё раз, когда закончите.");
+        voiceStarting = false;
         return;
     }
     if (!recognition) {
@@ -1021,6 +1181,7 @@ function startRecognition() {
         recognition.continuous = false;
         recognition.maxAlternatives = 1;
         recognition.onstart = () => {
+            voiceStarting = false;
             setVoiceListening(true);
             voiceMessage("Слушаю… Говорите запрос.");
         };
@@ -1042,15 +1203,21 @@ function startRecognition() {
             }
         };
         recognition.onerror = event => {
-            if (event.error === "aborted") return;
-            voiceCancelled = event.error !== "no-speech";
+            const fallback = !["not-allowed", "audio-capture"].includes(event.error);
+            voiceCancelled = !fallback;
             setVoiceListening(false);
-            voiceMessage(recognitionErrors[event.error] || "Не удалось распознать голос.", true, 6000);
+            voiceStarting = false;
+            if (!fallback) voiceMessage(recognitionErrors[event.error] || "Не удалось распознать голос.", true, 7000);
         };
-        recognition.onend = () => finishRecognition();
+        recognition.onend = () => {
+            voiceStarting = false;
+            void finishRecognition();
+        };
     }
     try { recognition.start(); } catch (_) {
+        discardRecording();
         setVoiceListening(false);
+        voiceStarting = false;
         voiceMessage("Микрофон уже занят. Попробуйте ещё раз.", true, 5000);
     }
 }
@@ -1062,6 +1229,7 @@ window.formaVoiceEvent = payload => {
     }
     if (!event || !event.type) return;
     if (event.type === "start") {
+        voiceStarting = false;
         setVoiceListening(true);
         voiceMessage("Слушаю… Говорите запрос.");
         return;
@@ -1079,11 +1247,12 @@ window.formaVoiceEvent = payload => {
             setVoiceListening(false);
             return;
         }
-        finishRecognition();
+        void finishRecognition();
         return;
     }
     if (event.type === "error") {
         voiceCancelled = true;
+        voiceStarting = false;
         setVoiceListening(false);
         const code = String(event.code || "");
         voiceMessage(nativeVoiceErrors[code] || recognitionErrors[code] || "Не удалось распознать голос.", true, 6000);
@@ -1092,14 +1261,7 @@ window.formaVoiceEvent = payload => {
 
 if (voiceInput) {
     voiceInput.disabled = !recognitionSupported;
-    voiceInput.onclick = () => {
-        if (listenActive) {
-            stopRecognition();
-            voiceMessage("Запись остановлена.", false, 2500);
-        } else {
-            startRecognition();
-        }
-    };
+    voiceInput.onclick = () => { void startRecognition(); };
 }
 if (voiceOutput) {
     voiceOutput.checked = speakReplies;
@@ -1109,7 +1271,7 @@ if (voiceOutput) {
 }
 if (voiceSupport) {
     if (nativeVoice) voiceSupport.textContent = "Доступно системное распознавание речи Android.";
-    else if (recognitionSupported) voiceSupport.textContent = "Нажмите микрофон и скажите запрос. Работает в Chrome, Edge и приложении Форма.";
+    else if (recognitionSupported) voiceSupport.textContent = "Нажмите микрофон и скажите запрос. Если браузер не распознал речь, запись обработает локальный сервер.";
     else voiceSupport.textContent = "Этот браузер не поддерживает голосовой ввод. Откройте чат в Chrome или приложении Форма.";
     if (!synthesisSupported) voiceSupport.textContent += " Озвучивание ответов недоступно.";
 }

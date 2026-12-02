@@ -24,6 +24,7 @@ from bank_client import MOCK_API_URL, Bank, BankError, display_document
 from mock_api import EXECUTED_STATUS, PAYMENT_TYPE
 from security import HTTPGuard, IDENTIFIER, bank_origin, service_credentials
 from storage import connect
+from voice import VoiceUnavailable, transcribe
 from workflow import (WRITE_STOPPED, conversation, decide, initialize, invalidate, make_new_snapshot,
                       make_snapshot, reconcile, save_preview, validate_context)
 
@@ -67,6 +68,18 @@ app.add_middleware(HTTPGuard, audit_denial=audit_denial)
 @app.get("/healthz")
 def health():
     return {"ok": True}
+
+
+@app.post("/api/voice")
+async def voice_input(request: Request):
+    audio = await request.body()
+    if len(audio) < 3200:
+        return {"text": ""}
+    try:
+        text = await run_in_threadpool(transcribe, audio)
+    except VoiceUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"text": text}
 
 
 @app.exception_handler(RequestValidationError)

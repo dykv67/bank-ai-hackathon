@@ -16,6 +16,8 @@ from starlette.datastructures import Headers
 from storage import connect, data_directory
 
 MAX_BODY = 8192
+MAX_VOICE_BODY = 1024 * 1024
+VOICE_PATH = "/api/voice"
 MAX_READ = 1024 * 1024
 MAX_AMOUNT_MINOR = 99_999_999_999_999
 SESSION_SECONDS = 8 * 60 * 60
@@ -158,26 +160,31 @@ class HTTPGuard:
                                           status_code=429, headers={"Retry-After": "60"})(scope, receive, secured_send)
             self.counts[bucket] = count + 1
         if api and method in WRITES:
+            voice = path == VOICE_PATH
+            limit = MAX_VOICE_BODY if voice else MAX_BODY
             raw_length = headers.get("content-length")
             if raw_length is not None and (not raw_length.isascii() or not raw_length.isdecimal() or
-                                           len(raw_length) > 5 or int(raw_length) > MAX_BODY):
+                                           len(raw_length) > len(str(limit)) or int(raw_length) > limit):
                 return await reject(413, "body_limit", "Запрос превышает допустимый размер.")
             body = bytearray()
-            deadline = monotonic() + 5
+            deadline = monotonic() + (10 if voice else 5)
             try:
                 while True:
                     message = await wait_for(receive(), max(0, deadline - monotonic()))
                     if message["type"] == "http.disconnect":
                         return
                     body.extend(message.get("body", b""))
-                    if len(body) > MAX_BODY:
+                    if len(body) > limit:
                         return await reject(413, "body_limit", "Запрос превышает допустимый размер.")
                     if not message.get("more_body"):
                         break
             except TimeoutError:
                 return await reject(408, "body_timeout", "Не удалось получить тело запроса вовремя.")
-            if body and headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-                return await reject(415, "media_type", "Ожидается JSON-запрос.")
+            media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            expected = "application/octet-stream" if voice else "application/json"
+            if body and media_type != expected:
+                return await reject(415, "media_type",
+                                    "Требуется аудиозапись в формате PCM." if voice else "Ожидается JSON-запрос.")
 
             delivered = False
             async def read_bounded_body():
