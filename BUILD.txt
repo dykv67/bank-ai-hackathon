@@ -1,0 +1,3 @@
+Source: 7385b65846ae91334ad0cfa90c830c9c9806be4e
+Android: v1.0.3
+https://github.com/dykv67/bank-ai-hackathon/commit/7385b65846ae91334ad0cfa90c830c9c9806be4e
