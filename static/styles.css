@@ -84,7 +84,7 @@ small { font-size: .79rem; }
 .layout { max-width: 1264px; margin: 0 auto; }
 main { min-width: 0; padding: 21px 16px calc(var(--nav-height) + 22px + env(safe-area-inset-bottom)); }
 .tabs {
-    position: fixed; z-index: 5; inset: auto 0 0;
+    position: fixed; z-index: 5; left: 0; right: 0; bottom: 0;
     display: grid; grid-template-columns: repeat(3, 1fr);
     min-height: calc(var(--nav-height) + env(safe-area-inset-bottom));
     padding: 7px 16px 0;
@@ -242,7 +242,7 @@ dialog::backdrop { background: #14251bb0; }
     :root { --header-height: 74px; }
     .layout { display: grid; grid-template-columns: 170px minmax(0, 1fr); padding: 0 26px; }
     .topbar-content { padding: 0 28px; }
-    .tabs { position: sticky; top: calc(var(--header-height) + 22px); align-self: start; display: grid; grid-template-columns: 1fr; gap: 7px; padding: 0 11px 0 0; background: transparent; border: 0; }
+    .tabs { position: sticky; top: calc(var(--header-height) + 22px); bottom: auto; align-self: start; display: grid; grid-template-columns: 1fr; gap: 7px; padding: 0 11px 0 0; background: transparent; border: 0; }
     .tabs a { flex-direction: row; gap: 9px; justify-content: flex-start; padding: 0 11px; border-radius: 11px; font-size: .86rem; }
     .tabs a[aria-current] { background: var(--accent-soft); }
     .tabs a[aria-current] span { padding: 0; }

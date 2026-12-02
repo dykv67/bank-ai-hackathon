@@ -14,6 +14,8 @@ from service_support import ROOT, cleanup_temporary, start_service
 
 def exercise(page, context, url, output):
     page.goto(url)
+    tabbar = page.locator(".tabs")
+    assert tabbar.evaluate("(node) => Math.abs(node.getBoundingClientRect().bottom - innerHeight) <= 1")
     expect(page.locator("#balance")).to_contain_text("BYN")
     expect(page.locator("#recent .transaction")).to_have_count(4)
     if output:
@@ -65,7 +67,7 @@ def exercise(page, context, url, output):
     message = page.locator("#message")
     message.focus()
     page.set_viewport_size({"width": 390, "height": 520})
-    expect(page.locator(".tabs")).to_be_hidden()
+    expect(tabbar).to_be_hidden()
     expect(message).to_be_in_viewport()
     message.blur()
     page.set_viewport_size({"width": 390, "height": 844})

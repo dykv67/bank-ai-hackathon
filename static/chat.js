@@ -376,6 +376,7 @@ async function send(message, version = activeVersion, recheck = false) {
         }
         if (reply.preview) showPreview(reply.preview);
         if (reply.forecast) forecastCard = showForecast(reply.forecast, reply.forecast_details);
+        if (reply.preview || reply.forecast || reply.state) input.blur();
         if (reply.explanation) showExplanation(reply.explanation, reply.explanation_details);
         if (reply.document_id && reply.explanation && reply.explanation.facts.bank_status) {
             const result = element("article", null, "result-card");
@@ -410,7 +411,6 @@ async function send(message, version = activeVersion, recheck = false) {
         } else {
             conversation.scrollTop = conversation.scrollHeight;
         }
-        if (!$("#assistant").hidden && awaitingSupplier && document.activeElement === input) input.focus();
     }
 }
 
@@ -669,6 +669,10 @@ async function bootstrap() {
         }
     } catch (error) {
         notice(error.message, true);
+        if (!context) {
+            $("#balance").textContent = "Недоступен";
+            readState($("#recent"), "empty-state", "Операции появятся после подключения.");
+        }
     } finally {
         connecting = false;
         updateControls();
