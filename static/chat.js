@@ -746,7 +746,7 @@ async function send(message, version = activeVersion, recheck = false, draft = n
         }
         if (reply.document_id || reply.state === "uncertain") {
             markProjectionsStale();
-            await refreshBalance();
+            void refreshBalance();
         }
         if (decisionUncertain && recheck) decisionUncertain = false;
         notice();
@@ -825,10 +825,14 @@ function showContext(data) {
     document.querySelectorAll(".context").forEach(node => node.textContent = profile.name + " · " + context.account);
 }
 
+let balanceRefresh = 0;
 async function refreshBalance() {
+    const startingContext = context;
+    const generation = ++balanceRefresh;
     try {
         const data = await api("/api/workspace");
-        if (context && data.context.client_id === context.client_id && data.context.account === context.account) {
+        if (context && startingContext === context && generation === balanceRefresh &&
+            data.context.client_id === context.client_id && data.context.account === context.account) {
             showContext(data);
         }
     } catch (_) {

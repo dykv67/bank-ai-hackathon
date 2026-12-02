@@ -1,12 +1,20 @@
 """Confirm that the simulation can execute a signed payment and debit exactly once."""
 import json
+import os
 import sqlite3
 import unittest
 from contextlib import closing
 from http.cookiejar import CookieJar
+from urllib.error import URLError
+from unittest.mock import patch
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
+from audit import Audit
+from bank_client import Bank, urlopen
+import confirmation
 from service_support import authorize_payment, DemoServices
+from storage import connect
+from workflow import decide
 
 
 class ExecutedPaymentTest(DemoServices, unittest.TestCase):
@@ -54,6 +62,35 @@ class ExecutedPaymentTest(DemoServices, unittest.TestCase):
         self.assertEqual(repeated, reply)
         self.assertEqual(self.sql("SELECT balance_minor FROM accounts WHERE number='DEMO-BYN-1001'")[0][0],
                          self.balance - 248050)
+
+
+    def test_lost_sign_response_reconciles_real_debit_without_second_write(self):
+        preview = self.chat("Повтори платёж Север Снаб")["preview"]
+        amount = preview["details"]["amount_minor"]
+        version = preview["version"]
+        before = self.sql("SELECT count(*) FROM write_calls")[0][0]
+
+        def drop_signed_response(request, **options):
+            response = urlopen(request, **options)
+            if request.method == "POST" and request.full_url.endswith("/sign"):
+                response.close()
+                raise URLError("Simulated response loss after real bank commit")
+            return response
+
+        with patch.dict(os.environ, BANK_DEMO_DIR=str(self.folder)), closing(connect("assistant")) as db:
+            session = db.execute("SELECT * FROM sessions WHERE version=?", (version,)).fetchone()
+            issued = confirmation.issue(db, session, version, False)
+            code = confirmation.notification(db, session)["notification"]["code"]
+            bank = Bank(db, session["client_id"], version, Audit(db, session))
+            with patch("bank_client.MOCK_API_URL", self.service_env["MOCK_API_URL"]), patch(
+                    "bank_client.urlopen", side_effect=drop_signed_response):
+                result = decide(db, session, bank, version, True, authorization=(issued["challenge"], code))
+        self.assertIn("Исполнен", result["message"])
+        self.assertEqual(self.sql("SELECT status_id FROM documents WHERE id=?", (result["document_id"],)), [(17041,)])
+        self.assertEqual(self.sql("SELECT balance_minor FROM accounts WHERE number='DEMO-BYN-1001'"),
+                         [(self.balance - amount,)])
+        self.chat("да", version)
+        self.assertEqual(self.sql("SELECT count(*) FROM write_calls"), [(before + 3,)])
 
 
 if __name__ == "__main__":

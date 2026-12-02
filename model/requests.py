@@ -355,6 +355,8 @@ def parse_message(message, classifier, today=None, payment_slots=False):
              "нет": Intent.CANCEL, "отмена": Intent.CANCEL, "отмени": Intent.CANCEL}
     if text in exact:
         return Command(exact[text], explicit=True)
+    if re.fullmatch(r"нет[\s,]+отмена", text):
+        return Command(Intent.CANCEL, explicit=True)
     if text == "использовать выбранный счет":
         return Command(Intent.ACCOUNT, explicit=True)
 

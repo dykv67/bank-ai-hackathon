@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import secrets
 import time
-from threading import Lock
+from threading import Lock, Timer
 
 from fastapi import HTTPException
 
@@ -48,11 +48,22 @@ def live_draft(db, session, version):
         (version, session["id"], time.time(), time.time(), session["client_id"], session["account"])).fetchone()
 
 
+def remove_delivery(challenge):
+    entry = _notifications.pop(challenge, None)
+    if entry:
+        entry[3].cancel()
+
+
+def expire_delivery(challenge):
+    with _notification_lock:
+        remove_delivery(challenge)
+
+
 def memory_code(challenge, now):
     with _notification_lock:
         expired = [key for key, entry in _notifications.items() if entry[1] <= now]
         for key in expired:
-            del _notifications[key]
+            remove_delivery(key)
         entry = _notifications.get(challenge)
         return entry[0] if entry else None
 
@@ -77,7 +88,7 @@ def forget_invalid(db, session_id):
     with _notification_lock:
         for key in candidates:
             if key != live:
-                _notifications.pop(key, None)
+                remove_delivery(key)
 
 
 def issue(db, session, version, resend):
@@ -118,8 +129,11 @@ def issue(db, session, version, resend):
                    (challenge, session["client_id"], session["id"], now))
     with _notification_lock:
         if old:
-            _notifications.pop(old["challenge"], None)
-        _notifications[challenge] = (code, expires, session["id"])
+            remove_delivery(old["challenge"])
+        timer = Timer(max(0, expires - time.time()), expire_delivery, args=(challenge,))
+        timer.daemon = True
+        _notifications[challenge] = (code, expires, session["id"], timer)
+        timer.start()
     return {"challenge": challenge, "expires": expires, "resend_after": now + RESEND_DELAY}
 
 

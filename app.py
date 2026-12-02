@@ -173,7 +173,14 @@ class CodeVerification(BaseModel):
 def request_payment_code(body: CodeRequest, request: Request, response: Response):
     with conversation(request, response) as (db, session):
         validate_context(db, session, body.context)
-        result = confirmation.issue(db, session, body.version, body.resend)
+        try:
+            result = confirmation.issue(db, session, body.version, body.resend)
+        except HTTPException as error:
+            reason = "challenge_rate_limited" if error.status_code == 429 else "challenge_unavailable"
+            with db:
+                Audit(db, session).record("payment_code", state="blocked", reason=reason,
+                                          http_code=error.status_code)
+            raise
         with db:
             Audit(db, session).record("payment_code", state="completed", reason="challenge_requested")
         return result
@@ -196,7 +203,12 @@ def verify_payment_code(body: CodeVerification, request: Request, response: Resp
             return JSONResponse({"detail": error}, status_code=409)
         audit = Audit(db, session, MODEL_VERSION)
         bank = Bank(db, session["client_id"], body.version, audit)
-        reply = decide(db, session, bank, body.version, True, authorization=(body.challenge, body.code))
+        try:
+            reply = decide(db, session, bank, body.version, True, authorization=(body.challenge, body.code))
+        except HTTPException as error:
+            with db:
+                audit.record("payment_code", state="blocked", reason="challenge_changed", http_code=error.status_code)
+            raise
         return {"result": ChatReply(**remember_explanation(db, session, audit, reply),
                     can_recheck=unresolved(db, session) is not None).model_dump()}
 
