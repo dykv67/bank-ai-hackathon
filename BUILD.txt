@@ -1,0 +1,8 @@
+Forma 1.2.1-test
+Package: by.vadarod.demobank.v120test
+VersionCode: 11
+Android: API 26+
+Source: https://github.com/dykv67/bank-ai-hackathon/commit/5b720c0981a59f15c4ac7b188bafd8d9b8beb7d2
+Backend instructions: https://github.com/dykv67/bank-ai-hackathon/blob/5b720c0981a59f15c4ac7b188bafd8d9b8beb7d2/docs/v1.2.1-acceptance.md
+Build: FORMA_TEST_APK=1 ANDROID_HOME=/path/to/sdk bash android/build.sh
+Test signer SHA-256: 1c63c1e291148ed9d068972ef48cc8ce9341fee70af295183ab34076ec05b24d
