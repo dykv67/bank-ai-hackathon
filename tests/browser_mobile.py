@@ -12,6 +12,70 @@ from playwright.sync_api import expect, sync_playwright
 from service_support import ROOT, cleanup_temporary, start_service
 
 
+def check_history_navigation(page, url):
+    page.goto(url)
+    expect(page.locator("#balance")).to_contain_text("BYN")
+    pending = []
+
+    def hold_history(route):
+        if "limit=50" in route.request.url:
+            pending.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/operations?*", hold_history)
+    operations = page.get_by_role("link", name="Операции", exact=True)
+    home = page.get_by_role("link", name="Главная", exact=True)
+    operations.click()
+    expect(page.locator("#history .loading-state")).to_be_visible()
+    home.click()
+    operations.click()
+    expect(page.locator("#history .loading-state")).to_be_visible()
+    assert len(pending) == 1
+    pending[0].continue_()
+    first = page.locator("#history .transaction").first
+    first.locator("summary").click()
+    expect(first.locator(".transaction-details")).to_be_visible()
+    page.evaluate("window.scrollTo(0, 420)")
+    home.click()
+    operations.click()
+    assert abs(page.evaluate("window.scrollY") - 420) < 3
+    expect(first).to_have_attribute("open", "")
+    page.unroute("**/api/operations?*", hold_history)
+
+
+def check_chat_scroll(page, message):
+    conversation = page.locator(".conversation")
+    for _ in range(2):
+        message.fill("Почему?")
+        message.press("Enter")
+        expect(page.locator(".pending")).to_have_count(0)
+    assert conversation.evaluate("(node) => node.scrollHeight - node.clientHeight > 160")
+    pending = []
+
+    def hold_reply(route):
+        pending.append(route)
+
+    page.route("**/api/chat", hold_reply)
+    message.fill("Почему?")
+    message.press("Enter")
+    expect(page.locator(".pending")).to_be_visible()
+    position = conversation.evaluate("""async node => {
+        node.scrollTop = 42;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return node.scrollTop;
+    }""")
+    assert position == 42 and len(pending) == 1
+    pending[0].continue_()
+    expect(page.locator(".pending")).to_have_count(0)
+    page.unroute("**/api/chat", hold_reply)
+    expect(conversation).to_be_visible()
+    assert abs(conversation.evaluate("(node) => node.scrollTop") - position) < 3
+    page.get_by_role("link", name="Главная", exact=True).click()
+    page.get_by_role("link", name="Помощник", exact=True).click()
+    assert abs(conversation.evaluate("(node) => node.scrollTop") - position) < 3
+
+
 def exercise(page, context, url, output):
     page.goto(url)
     tabbar = page.locator(".tabs")
@@ -71,6 +135,8 @@ def exercise(page, context, url, output):
     expect(message).to_be_in_viewport()
     message.blur()
     page.set_viewport_size({"width": 390, "height": 844})
+    expect(tabbar).to_be_visible()
+    check_chat_scroll(page, message)
 
     # Use an exact generated recipient such that the server can prepare a preview.
     message.fill("Повтори платёж по УНП 000100012")
@@ -106,11 +172,13 @@ def main():
             try:
                 context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
                 exercise(context.new_page(), context, url, output)
+                check_history_navigation(context.new_page(), url)
             finally:
                 browser.close()
         with closing(sqlite3.connect(path / "bank.sqlite")) as db:
             assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
-    print("Mobile Chromium: dashboard, account switching, theme, pagination, chart, keyboard and safe reconnect passed")
+    print("Mobile Chromium: dashboard, account switching, theme, pagination, chart, keyboard,")
+    print("safe reconnect, deduplicated history loads and preserved scroll positions passed")
 
 
 if __name__ == "__main__":

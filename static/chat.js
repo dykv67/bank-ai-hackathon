@@ -6,10 +6,13 @@ const accountSelect = $("#account");
 let context, profile, activeVersion;
 let busy = false;
 let awaitingSupplier = false;
-let historyGeneration = 0;
-let recentGeneration = 0;
 let connecting = false;
 let decisionUncertain = false;
+let activeSection;
+let activePreviewCard;
+let followChat = true;
+let chatFrame = 0;
+let chatTarget;
 const settings = $("#settings");
 const paymentDecisions = /^(да|подтверждаю|подтвердить в симуляции|нет|отмена|отмени)[.! ]*$/i;
 
@@ -68,20 +71,43 @@ function notice(message = "", retry = false) {
     }
 }
 
+const moneyFormats = new Map();
 function money(minor, currency) {
     if (minor == null) return "—";
-    return new Intl.NumberFormat("ru-BY", {style: "currency", currency, currencyDisplay: "code"}).format(minor / 100);
+    if (!moneyFormats.has(currency)) {
+        moneyFormats.set(currency, new Intl.NumberFormat("ru-BY", {style: "currency", currency, currencyDisplay: "code"}));
+    }
+    return moneyFormats.get(currency).format(minor / 100);
 }
 
 function date(value) {
     return value ? value.slice(0, 10).split("-").reverse().join(".") : "—";
 }
 
-function addMessage(text, role) {
-    const node = element("p", text, "message " + role);
-    conversation.append(node);
-    conversation.scrollTop = conversation.scrollHeight;
-    return node;
+conversation.addEventListener("scroll", () => {
+    followChat = conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop < 48;
+}, {passive: true});
+
+function scheduleChatScroll(target = null) {
+    if (activeSection !== "assistant" || !followChat) return;
+    chatTarget = target;
+    if (chatFrame) return;
+    chatFrame = requestAnimationFrame(() => {
+        chatFrame = 0;
+        if (activeSection === "assistant" && followChat) {
+            conversation.scrollTop = chatTarget ? chatTarget.offsetTop : conversation.scrollHeight;
+        }
+        chatTarget = null;
+    });
+}
+
+function appendChat(fragment, target) {
+    conversation.append(fragment);
+    scheduleChatScroll(target);
+}
+
+function messageNode(text, role) {
+    return element("p", text, "message " + role);
 }
 
 function paymentCard(supplier, minor, currency, fields) {
@@ -90,23 +116,23 @@ function paymentCard(supplier, minor, currency, fields) {
     for (const [label, value] of fields) details.append(element("dt", label), element("dd", value));
     card.append(element("h2", supplier), element("p", money(minor, currency),
         minor < 0 ? "amount negative" : "amount"), details);
-    conversation.append(card);
     return card;
 }
 
 function clearPreview(label = "Превью закрыто") {
     activeVersion = null;
-    conversation.querySelectorAll(".decision button").forEach(button => button.disabled = true);
-    for (const badge of conversation.querySelectorAll(".preview-status:not([data-closed])")) {
-        badge.dataset.closed = "";
-        replaceChildren(badge, icon("clock"), document.createTextNode(label));
-    }
+    if (!activePreviewCard) return;
+    activePreviewCard.querySelectorAll(".decision button").forEach(button => button.disabled = true);
+    const badge = activePreviewCard.querySelector(".preview-status");
+    badge.dataset.closed = "";
+    replaceChildren(badge, icon("clock"), document.createTextNode(label));
+    activePreviewCard = null;
 }
 
 function addAccountChoice() {
     const choice = element("button", "Использовать выбранный счёт", "secondary");
     choice.onclick = () => { choice.disabled = true; send(choice.textContent); };
-    conversation.append(choice);
+    return choice;
 }
 
 function showPreview(preview) {
@@ -130,6 +156,8 @@ function showPreview(preview) {
         actions.append(button);
     }
     card.append(actions);
+    activePreviewCard = card;
+    return card;
 }
 
 const explanationStates = {
@@ -215,7 +243,6 @@ function showExplanation(explanation, open) {
     details.append(element("p", "Запросов записи в банк за этот шаг диалога: " + explanation.write_requests + "."));
     if (explanationReasons[explanation.reason]) details.append(element("p", explanationReasons[explanation.reason]));
     if (explanation.next_action) details.append(element("p", explanation.next_action));
-    conversation.append(details);
     return details;
 }
 
@@ -286,53 +313,66 @@ function showForecast(result, openDetails) {
 
 function forecastChart(points, format) {
     const chart = element("div", null, "forecast-chart");
+    const graph = element("div", null, "forecast-graph");
+    const marker = element("span", null, "forecast-marker");
     const canvas = element("canvas");
     canvas.width = 600;
     canvas.height = 178;
-    canvas.setAttribute("aria-hidden", "true");
+    graph.setAttribute("aria-hidden", "true");
+    graph.append(canvas, marker);
     const label = element("label", "Плановые даты списаний");
     const slider = element("input");
     Object.assign(slider, {type: "range", min: 0, max: points.length - 1, step: 1, value: points.length - 1});
     const output = element("output");
     output.setAttribute("aria-live", "polite");
     label.append(slider);
-    chart.append(canvas, label, output);
+    chart.append(graph, label, output);
     const times = points.map(point => Date.parse(point.date));
     const balances = points.map(point => point.balance_minor);
     const low = Math.min(...balances), high = Math.max(...balances);
     const padding = 16;
-    const position = index => [
+    const positions = points.map((point, index) => [
         padding + (times[index] - times[0]) / (times[times.length - 1] - times[0]) * (canvas.width - 2 * padding),
         padding + (high - balances[index]) / (high - low || 1) * (canvas.height - 2 * padding),
-    ];
-    function render() {
-        const selected = Number(slider.value);
-        const point = points[selected];
-        output.textContent = date(point.date) + " · " + format(point.balance_minor) +
-            (point.expense_minor == null ? "" : " · списание " + format(point.expense_minor));
-        slider.setAttribute("aria-valuetext", output.textContent);
-        const ctx = canvas.getContext("2d");
-        const color = getComputedStyle(document.documentElement);
+    ]);
+    const ctx = canvas.getContext("2d");
+    function drawSeries(color) {
+        if (!ctx) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.lineWidth = 3;
-        ctx.strokeStyle = color.getPropertyValue("--line");
+        ctx.strokeStyle = color.line;
         if (low < 0 && high > 0) {
             const zero = padding + high / (high - low) * (canvas.height - 2 * padding);
             ctx.beginPath(); ctx.moveTo(padding, zero); ctx.lineTo(canvas.width - padding, zero); ctx.stroke();
         }
-        ctx.strokeStyle = color.getPropertyValue("--accent");
+        ctx.strokeStyle = color.accent;
         ctx.lineWidth = 4;
-        ctx.beginPath(); ctx.moveTo(...position(0));
+        ctx.beginPath(); ctx.moveTo(...positions[0]);
         for (let index = 1; index < points.length; index++) {
-            const [x, y] = position(index);
-            ctx.lineTo(x, position(index - 1)[1]); ctx.lineTo(x, y);
+            const [x, y] = positions[index];
+            ctx.lineTo(x, positions[index - 1][1]); ctx.lineTo(x, y);
         }
         ctx.stroke();
-        ctx.fillStyle = color.getPropertyValue(point.balance_minor < 0 ? "--danger" : "--accent");
-        ctx.beginPath(); ctx.arc(...position(selected), 8, 0, Math.PI * 2); ctx.fill();
     }
-    slider.oninput = render;
-    render();
+    let frame = 0, displayed;
+    function showPoint() {
+        frame = 0;
+        const selected = Number(slider.value);
+        if (selected === displayed) return;
+        displayed = selected;
+        const point = points[selected];
+        output.textContent = date(point.date) + " · " + format(point.balance_minor) +
+            (point.expense_minor == null ? "" : " · списание " + format(point.expense_minor));
+        slider.setAttribute("aria-valuetext", output.textContent);
+        const [x, y] = positions[selected];
+        marker.style.left = (100 * x / canvas.width) + "%";
+        marker.style.top = (100 * y / canvas.height) + "%";
+        marker.classList.toggle("negative", point.balance_minor < 0);
+    }
+    slider.oninput = () => { if (!frame) frame = requestAnimationFrame(showPoint); };
+    chart.addEventListener("charttheme", event => drawSeries(event.detail));
+    drawSeries(chartPalette);
+    showPoint();
     return chart;
 }
 
@@ -340,10 +380,12 @@ function resetChat() {
     clearPreview();
     awaitingSupplier = false;
     decisionUncertain = false;
-    replaceChildren(conversation);
+    followChat = true;
     input.value = "";
     input.placeholder = "Напишите сообщение";
-    addMessage("Какой платёж найти или повторить? Могу также подготовить новый платёж и рассчитать прогноз.", "assistant");
+    const fragment = document.createDocumentFragment();
+    fragment.append(messageNode("Какой платёж найти или повторить? Могу также подготовить новый платёж и рассчитать прогноз.", "assistant"));
+    return fragment;
 }
 
 async function send(message, version = activeVersion, recheck = false) {
@@ -352,10 +394,12 @@ async function send(message, version = activeVersion, recheck = false) {
     const decisionRequest = Boolean(version && paymentDecisions.test(message));
     updateControls();
     input.value = "";
-    addMessage(message, "user");
-    const pending = addMessage("Обрабатываю запрос…", "assistant");
+    const request = document.createDocumentFragment();
+    const pending = messageNode("Обрабатываю запрос…", "assistant");
     pending.classList.add("pending");
-    let forecastCard;
+    request.append(messageNode(message, "user"), pending);
+    followChat = true;
+    appendChat(request);
     try {
         const reply = recheck ? await api("/api/payment-status", context) :
             await api("/api/chat", {message, context, version, awaiting_supplier: awaitingSupplier});
@@ -365,59 +409,66 @@ async function send(message, version = activeVersion, recheck = false) {
         }
         awaitingSupplier = reply.awaiting_supplier;
         input.placeholder = awaitingSupplier ? "Название поставщика или УНП" : "Напишите сообщение";
-        pending.remove();
-        addMessage(reply.message, "assistant");
+        const response = document.createDocumentFragment();
+        response.append(messageNode(reply.message, "assistant"));
         if (reply.payment) {
             const p = reply.payment;
-            paymentCard(p.supplier, p.amount_minor, p.currency, [
+            response.append(paymentCard(p.supplier, p.amount_minor, p.currency, [
                 [p.date_kind === "execution" ? "Дата исполнения" : "Дата документа", date(p.date)],
                 ["Назначение", p.purpose], ["Счёт списания", context.account], ["Источник", p.source + " · " + p.document_id]
-            ]);
+            ]));
         }
-        if (reply.preview) showPreview(reply.preview);
-        if (reply.forecast) forecastCard = showForecast(reply.forecast, reply.forecast_details);
+        const forecastCard = reply.forecast && showForecast(reply.forecast, reply.forecast_details);
+        if (reply.preview) response.append(showPreview(reply.preview));
+        if (forecastCard) response.append(forecastCard);
         if (reply.preview || reply.forecast || reply.state) input.blur();
-        if (reply.explanation) showExplanation(reply.explanation, reply.explanation_details);
+        if (reply.explanation) response.append(showExplanation(reply.explanation, reply.explanation_details));
         if (reply.document_id && reply.explanation && reply.explanation.facts.bank_status) {
             const result = element("article", null, "result-card");
             result.append(element("strong", reply.explanation.facts.bank_status),
                 element("small", reply.document_id));
-            conversation.append(result);
+            response.append(result);
         }
         if (reply.message.includes("Использовать выбранный счёт")) {
-            addAccountChoice();
+            response.append(addAccountChoice());
         }
-        if (reply.document_id) loadRecent();
-        if (reply.state && $("#operations").hidden === false) await loadOperations();
+        pending.replaceWith(response);
+        scheduleChatScroll(forecastCard);
+        if (decisionRequest || recheck || reply.state || reply.document_id) {
+            invalidateOperations();
+            loadVisibleOperations();
+        }
         if (decisionUncertain && recheck) decisionUncertain = false;
         notice();
     } catch (error) {
-        pending.remove();
+        let failure;
         if (decisionRequest) {
             decisionUncertain = true;
             clearPreview("Ответ сервера не получен");
-            addMessage("Решение могло дойти до сервера. Восстановите соединение и проверьте состояние в «Операциях» или через проверку статуса.", "assistant").classList.add("failure");
+            invalidateOperations();
+            loadVisibleOperations();
+            failure = messageNode("Решение могло дойти до сервера. Восстановите соединение и проверьте состояние в «Операциях» или через проверку статуса.", "assistant");
         } else {
-            addMessage(error.message, "assistant").classList.add("failure");
+            failure = messageNode(error.message, "assistant");
             if (!recheck) input.value = message;
         }
+        failure.classList.add("failure");
+        pending.replaceWith(failure);
+        scheduleChatScroll();
         if (error.connection || decisionRequest || error.status === 409) notice(error.message, true);
     } finally {
         busy = false;
         updateControls();
-        if (forecastCard) {
-            conversation.scrollTop += forecastCard.getBoundingClientRect().top -
-                conversation.getBoundingClientRect().top;
-        } else {
-            conversation.scrollTop = conversation.scrollHeight;
-        }
     }
 }
 
 function updateControls() {
     const disabled = !context || busy || connecting;
-    for (const node of document.querySelectorAll("#profile, #account, #switch-account, .send, .example, [data-prompt], .decision button")) {
-        node.disabled = disabled || Boolean(node.dataset.version && node.dataset.version !== activeVersion);
+    for (const node of document.querySelectorAll("#profile, #account, #switch-account, .composer-send, .example, [data-prompt]")) {
+        node.disabled = disabled;
+    }
+    if (activePreviewCard) {
+        activePreviewCard.querySelectorAll(".decision button").forEach(button => button.disabled = disabled);
     }
 }
 
@@ -446,18 +497,18 @@ async function changeSelection(selection) {
     try {
         const result = await api("/api/context", selection);
         showContext(result);
-        resetChat();
+        const fragment = resetChat();
         if (result.followup) {
-            addMessage(result.followup.message, "assistant");
-            if (result.followup.preview) showPreview(result.followup.preview);
-            else if (result.followup.message.includes("Использовать выбранный счёт")) addAccountChoice();
-            if (result.followup.explanation) showExplanation(result.followup.explanation, false);
+            fragment.append(messageNode(result.followup.message, "assistant"));
+            if (result.followup.preview) fragment.append(showPreview(result.followup.preview));
+            else if (result.followup.message.includes("Использовать выбранный счёт")) fragment.append(addAccountChoice());
+            if (result.followup.explanation) fragment.append(showExplanation(result.followup.explanation, false));
         }
+        replaceChildren(conversation, fragment);
+        scheduleChatScroll();
         notice();
-        historyGeneration++;
-        recentGeneration++;
-        if (!$("#operations").hidden) await loadOperations();
-        else if (!$("#home").hidden) loadRecent();
+        invalidateOperations(true);
+        loadVisibleOperations();
     } catch (error) {
         profileSelect.value = context.client_id;
         accountSelect.value = context.account;
@@ -502,88 +553,134 @@ function readState(node, className, message, retry) {
     replaceChildren(node, status);
 }
 
-async function loadRecent() {
-    if (!context) return;
-    const generation = ++recentGeneration;
-    const accountCurrency = profile.accounts.find(a => a.number === context.account).currency;
-    const pane = $("#recent");
-    readState(pane, "loading-state", "Загружаю операции…");
-    try {
-        const docs = await api("/api/operations?" + new URLSearchParams({...context, limit: 4}));
-        if (generation !== recentGeneration) return;
-        if (!docs.length) {
-            readState(pane, "empty-state", "На этом счёте пока нет операций.");
-            return;
-        }
-        const list = element("div", null, "transaction-list");
-        list.append(...docs.map(transaction));
-        replaceChildren(pane, list);
-        const settled = docs.filter(d => d.status_id === 17041 && d.currency === accountCurrency &&
-            Number.isSafeInteger(d.amount_minor));
-        if (settled.length) {
-            const incoming = settled.filter(d => d.direction === "in").reduce((n, d) => n + d.amount_minor, 0);
-            const outgoing = settled.filter(d => d.direction === "out").reduce((n, d) => n + d.amount_minor, 0);
-            pane.append(element("p", "Среди показанных исполнено · поступило " + money(incoming, accountCurrency)
-                + " · списано " + money(outgoing, accountCurrency), "recent-totals"));
-        }
-    } catch (error) {
-        if (generation === recentGeneration) readState(pane, "error-state", error.message, loadRecent);
+const pagePositions = {};
+const recent = {pane: $("#recent"), limit: 4, render: renderRecent};
+const operations = {pane: $("#history"), limit: 50, render: renderOperations};
+let historyOffset = 0;
+
+// Coalesce rapid returns to a view. Every fetch still bypasses the HTTP cache.
+const readWindow = 750;
+
+function invalidateOperations(resetPage = false) {
+    for (const view of [recent, operations]) {
+        view.read = null;
+        view.rendered = null;
+        replaceChildren(view.pane);
+    }
+    if (resetPage) {
+        historyOffset = 0;
+        pagePositions.home = 0;
+        pagePositions.operations = 0;
+        if (activeSection !== "assistant") window.scrollTo(0, 0);
     }
 }
 
-async function loadOperations(offset = 0) {
+function loadVisibleOperations() {
+    if (activeSection === "home") return loadTransactions(recent);
+    if (activeSection === "operations") return loadTransactions(operations, historyOffset);
+}
+
+async function loadTransactions(view, offset = 0) {
     if (!context) return;
-    const generation = ++historyGeneration;
-    const history = $("#history");
-    readState(history, "loading-state", "Загружаю операции…");
+    const url = "/api/operations?" + new URLSearchParams({...context, limit: view.limit, offset});
+    if (view.read && view.read.url === url &&
+        (!view.read.done || performance.now() - view.read.done < readWindow)) return;
+
+    const read = {url};
+    view.read = read;
+    if (!view.rendered || view.rendered.url !== url) {
+        view.rendered = null;
+        readState(view.pane, "loading-state", "Загружаю операции…");
+    }
     try {
-        const limit = 50;
-        const docs = await api("/api/operations?" + new URLSearchParams({...context, limit, offset}));
-        if (generation !== historyGeneration) return;
-        if (docs.length === 0 && offset === 0) {
-            readState(history, "empty-state", "На этом счёте пока нет операций.");
-            return;
+        const docs = await api(url);
+        if (view.read !== read) return;
+        const signature = JSON.stringify(docs);
+        if (!view.rendered || view.rendered.signature !== signature) {
+            view.render(docs, offset);
+            view.rendered = {url, signature};
         }
-        replaceChildren(history);
-        if (!docs.length) history.append(element("p", "Дальше операций нет.", "empty-state"));
-        let lastDate, list;
-        for (const doc of docs) {
-            const day = date(doc.executed_at || doc.document_date);
-            if (day !== lastDate) {
-                lastDate = day;
-                list = element("div", null, "transaction-list");
-                history.append(element("h2", day, "day-heading"), list);
-            }
-            list.append(transaction(doc));
-        }
-        const pagination = element("div", null, "history-pagination");
-        for (const [label, target] of [["Более новые", offset - limit], ["Более ранние", offset + limit]]) {
-            if (target < 0 || target > 10000 || (target > offset && docs.length < limit)) continue;
-            const button = element("button", label, "secondary");
-            button.onclick = () => {
-                loadOperations(target);
-                window.scrollTo(0, 0);
-            };
-            pagination.append(button);
-        }
-        if (pagination.childNodes.length) history.append(pagination);
+        read.done = performance.now();
     } catch (error) {
-        if (generation === historyGeneration) readState(history, "error-state", error.message, () => loadOperations(offset));
+        if (view.read !== read) return;
+        view.read = null;
+        view.rendered = null;
+        readState(view.pane, "error-state", error.message, () => loadTransactions(view, offset));
     }
 }
+
+function renderRecent(docs) {
+    if (!docs.length) {
+        readState(recent.pane, "empty-state", "На этом счёте пока нет операций.");
+        return;
+    }
+    const list = element("div", null, "transaction-list");
+    list.append(...docs.map(transaction));
+    const fragment = document.createDocumentFragment();
+    fragment.append(list);
+    const currency = profile.accounts.find(a => a.number === context.account).currency;
+    const settled = docs.filter(d => d.status_id === 17041 && d.currency === currency &&
+        Number.isSafeInteger(d.amount_minor));
+    if (settled.length) {
+        const incoming = settled.filter(d => d.direction === "in").reduce((n, d) => n + d.amount_minor, 0);
+        const outgoing = settled.filter(d => d.direction === "out").reduce((n, d) => n + d.amount_minor, 0);
+        fragment.append(element("p", "Среди показанных исполнено · поступило " + money(incoming, currency)
+            + " · списано " + money(outgoing, currency), "recent-totals"));
+    }
+    replaceChildren(recent.pane, fragment);
+}
+
+function renderOperations(docs, offset) {
+    if (docs.length === 0 && offset === 0) {
+        readState(operations.pane, "empty-state", "На этом счёте пока нет операций.");
+        return;
+    }
+    const fragment = document.createDocumentFragment();
+    if (!docs.length) fragment.append(element("p", "Дальше операций нет.", "empty-state"));
+    let lastDate, list;
+    for (const doc of docs) {
+        const day = date(doc.executed_at || doc.document_date);
+        if (day !== lastDate) {
+            lastDate = day;
+            list = element("div", null, "transaction-list");
+            fragment.append(element("h2", day, "day-heading"), list);
+        }
+        list.append(transaction(doc));
+    }
+    const limit = operations.limit;
+    const pagination = element("div", null, "history-pagination");
+    for (const [label, target] of [["Более новые", offset - limit], ["Более ранние", offset + limit]]) {
+        if (target < 0 || target > 10000 || (target > offset && docs.length < limit)) continue;
+        const button = element("button", label, "secondary");
+        button.onclick = () => {
+            historyOffset = target;
+            loadVisibleOperations();
+            window.scrollTo(0, 0);
+        };
+        pagination.append(button);
+    }
+    if (pagination.childNodes.length) fragment.append(pagination);
+    replaceChildren(operations.pane, fragment);
+}
+
+const tabs = document.querySelectorAll(".tabs a");
+const sections = document.querySelectorAll("main > section");
+history.scrollRestoration = "manual";
 
 function navigate() {
     const id = ["assistant", "operations"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
-    for (const section of document.querySelectorAll("main > section")) section.hidden = section.id !== id;
-    for (const link of document.querySelectorAll(".tabs a")) {
+    if (id === activeSection) return;
+    if (activeSection) pagePositions[activeSection] = window.scrollY;
+    activeSection = id;
+    for (const section of sections) section.hidden = section.id !== id;
+    for (const link of tabs) {
         if (link.hash === "#" + id) link.setAttribute("aria-current", "page");
         else link.removeAttribute("aria-current");
     }
     if (id !== "assistant") input.blur();
-    else conversation.scrollTop = conversation.scrollHeight;
-    if (id === "operations") loadOperations();
-    if (id === "home") loadRecent();
-    window.scrollTo(0, 0);
+    else scheduleChatScroll();
+    window.scrollTo(0, pagePositions[id] || 0);
+    loadVisibleOperations();
 }
 
 function showSettings() {
@@ -610,11 +707,17 @@ window.addEventListener("hashchange", navigate);
 
 const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
 const themeField = $("#theme");
+let chartPalette;
 function applyTheme() {
     const theme = themeField.value === "auto" ? (systemTheme.matches ? "dark" : "light") : themeField.value;
+    if (chartPalette && document.documentElement.dataset.theme === theme) return;
     document.documentElement.dataset.theme = theme;
     document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#151d19" : "#f5f6ef";
-    for (const range of document.querySelectorAll(".forecast-chart input")) range.dispatchEvent(new Event("input"));
+    const color = getComputedStyle(document.documentElement);
+    chartPalette = {line: color.getPropertyValue("--line").trim(), accent: color.getPropertyValue("--accent").trim()};
+    for (const chart of conversation.querySelectorAll(".forecast-chart")) {
+        chart.dispatchEvent(new CustomEvent("charttheme", {detail: chartPalette}));
+    }
 }
 try {
     const savedTheme = localStorage.getItem("forma-theme");
@@ -629,22 +732,32 @@ applyTheme();
 
 const viewport = window.visualViewport;
 let restHeight = viewport ? viewport.height : window.innerHeight;
+let keyboardFrame = 0, viewportHeight, viewportWidth, keyboardOpen = false;
 function layoutKeyboard() {
-    const height = viewport ? viewport.height : window.innerHeight;
+    keyboardFrame = 0;
+    const height = Math.round(viewport ? viewport.height : window.innerHeight);
+    const width = Math.round(viewport ? viewport.width : window.innerWidth);
     const focused = document.activeElement === input;
-    if (!focused) restHeight = height;
+    if (!focused || width !== viewportWidth) restHeight = height;
     const keyboard = focused && restHeight - height > 90;
-    document.body.classList.toggle("keyboard", keyboard);
-    document.documentElement.style.setProperty("--viewport", Math.round(height) + "px");
-    if (keyboard) conversation.scrollTop = conversation.scrollHeight;
+    viewportWidth = width;
+    if (keyboard === keyboardOpen && height === viewportHeight) return;
+    if (keyboard !== keyboardOpen) document.body.classList.toggle("keyboard", keyboard);
+    if (height !== viewportHeight) document.documentElement.style.setProperty("--viewport", height + "px");
+    viewportHeight = height;
+    keyboardOpen = keyboard;
+    if (!chatTarget) scheduleChatScroll();
 }
-window.addEventListener("resize", layoutKeyboard);
-if (viewport) viewport.addEventListener("resize", layoutKeyboard);
-input.addEventListener("focus", layoutKeyboard);
-input.addEventListener("blur", layoutKeyboard);
+function queueKeyboardLayout() {
+    if (!keyboardFrame) keyboardFrame = requestAnimationFrame(layoutKeyboard);
+}
+window.addEventListener("resize", queueKeyboardLayout);
+if (viewport) viewport.addEventListener("resize", queueKeyboardLayout);
+input.addEventListener("focus", queueKeyboardLayout);
+input.addEventListener("blur", queueKeyboardLayout);
 layoutKeyboard();
 
-resetChat();
+appendChat(resetChat());
 updateControls();
 navigate();
 async function bootstrap() {
@@ -654,14 +767,15 @@ async function bootstrap() {
     notice("Подключаюсь к серверу…");
     try {
         const data = await api("/api/workspace");
-        if (context && (context.client_id !== data.context.client_id || context.account !== data.context.account)) {
-            resetChat();
-            historyGeneration++;
-            recentGeneration++;
+        const changed = context && (context.client_id !== data.context.client_id || context.account !== data.context.account);
+        if (changed) {
+            replaceChildren(conversation, resetChat());
+            scheduleChatScroll();
         }
         replaceChildren(profileSelect, ...data.clients.map(c => new Option(c.name, c.id)));
         showContext(data);
-        navigate();
+        invalidateOperations(changed);
+        loadVisibleOperations();
         if (decisionUncertain) {
             notice("Соединение восстановлено. Сверьте результат в «Операциях» или через проверку статуса.");
         } else {
