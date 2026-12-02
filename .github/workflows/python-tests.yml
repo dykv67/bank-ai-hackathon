@@ -25,11 +25,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
-      - run: python -B -m unittest discover -s tests -v
+      - run: python -B tests/ci_suite.py
         env:
           BANK_TEST_DIAGNOSTICS: ${{ runner.temp }}/bank-test-diagnostics
       - run: python -B -m model.intent evaluate
       - run: python -B -m model.final_evaluation
+      - run: python -B -m model.release_evaluation
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
