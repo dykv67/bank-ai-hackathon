@@ -38,7 +38,9 @@ def check_history_navigation(page, url):
     expect(first.locator(".transaction-details")).to_be_visible()
     page.evaluate("window.scrollTo(0, 420)")
     home.click()
+    expect(home).to_have_attribute("aria-current", "page")
     operations.click()
+    expect(operations).to_have_attribute("aria-current", "page")
     assert abs(page.evaluate("window.scrollY") - 420) < 3
     expect(first).to_have_attribute("open", "")
     page.unroute("**/api/operations?*", hold_history)
@@ -74,6 +76,25 @@ def check_chat_scroll(page, message):
     page.get_by_role("link", name="Главная", exact=True).click()
     page.get_by_role("link", name="Помощник", exact=True).click()
     assert abs(conversation.evaluate("(node) => node.scrollTop") - position) < 3
+
+
+def check_confirmed_payment_after_paging(page, url):
+    page.goto(url + "/#operations")
+    page.get_by_role("button", name="Более ранние").click()
+    expect(page.get_by_role("button", name="Более новые")).to_be_visible()
+    page.get_by_role("link", name="Помощник", exact=True).click()
+    message = page.locator("#message")
+    message.fill("Повтори платёж по УНП 000100012")
+    message.press("Enter")
+    page.get_by_role("button", name="Подтвердить в симуляции").click()
+    result = page.locator(".result-card")
+    expect(result).to_contain_text("Принят в симуляции")
+    document = result.locator("small").inner_text()
+    page.get_by_role("link", name="Операции", exact=True).click()
+    operation = page.locator("#history .transaction").filter(has_text="Документ " + document)
+    expect(operation.locator("[data-status='17020']")).to_be_visible()
+    expect(page.get_by_role("button", name="Более ранние")).to_be_visible()
+    expect(page.get_by_role("button", name="Более новые")).to_have_count(0)
 
 
 def exercise(page, context, url, output):
@@ -164,7 +185,7 @@ def main():
         subprocess.run([sys.executable, "-B", "-m", "generate_demo", "--directory", str(path),
                         "--seed", "8271", "--as-of", "2026-12-01"], cwd=ROOT, check=True,
                        stdout=subprocess.DEVNULL)
-        env = dict(os.environ, BANK_DEMO_DIR=str(path))
+        env = dict(os.environ, BANK_DEMO_DIR=str(path), MOCK_SIGN_RESULT="accepted")
         env["MOCK_API_URL"] = start_service("mock_api", path, env, cleanup.callback)
         url = start_service("app", path, env, cleanup.callback)
         with sync_playwright() as playwright:
@@ -173,12 +194,15 @@ def main():
                 context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
                 exercise(context.new_page(), context, url, output)
                 check_history_navigation(context.new_page(), url)
+                with closing(sqlite3.connect(path / "bank.sqlite")) as db:
+                    assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
+                check_confirmed_payment_after_paging(context.new_page(), url)
             finally:
                 browser.close()
         with closing(sqlite3.connect(path / "bank.sqlite")) as db:
-            assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 3
     print("Mobile Chromium: dashboard, account switching, theme, pagination, chart, keyboard,")
-    print("safe reconnect, deduplicated history loads and preserved scroll positions passed")
+    print("safe reconnect, deduplicated history loads, preserved scroll positions and fresh payment history passed")
 
 
 if __name__ == "__main__":

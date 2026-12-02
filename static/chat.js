@@ -435,7 +435,7 @@ async function send(message, version = activeVersion, recheck = false) {
         pending.replaceWith(response);
         scheduleChatScroll(forecastCard);
         if (decisionRequest || recheck || reply.state || reply.document_id) {
-            invalidateOperations();
+            invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
         }
         if (decisionUncertain && recheck) decisionUncertain = false;
@@ -445,7 +445,7 @@ async function send(message, version = activeVersion, recheck = false) {
         if (decisionRequest) {
             decisionUncertain = true;
             clearPreview("Ответ сервера не получен");
-            invalidateOperations();
+            invalidateOperations(true);
             loadVisibleOperations();
             failure = messageNode("Решение могло дойти до сервера. Восстановите соединение и проверьте состояние в «Операциях» или через проверку статуса.", "assistant");
         } else {
