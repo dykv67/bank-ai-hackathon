@@ -8,7 +8,7 @@ from http.cookiejar import CookieJar
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-from service_support import DemoServices
+from service_support import authorize_payment, payment_authorization, verify_authorization, DemoServices
 
 
 class RepeatPaymentTest(DemoServices, unittest.TestCase):
@@ -98,21 +98,28 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         version = self.preview()
         self.sql("bank", "UPDATE counterparties SET recipient_account='DEMO-CHANGED' WHERE id='sever'")
         try:
-            self.assertEqual(self.chat("да", version)["state"], "blocked")
+            self.assertEqual(authorize_payment(self.url, self.browser, version)["state"], "blocked")
             self.assertEqual(self.count_writes(), self.baseline)
         finally:
             self.sql("bank", "UPDATE counterparties SET recipient_account='DEMO-BYN-4101' WHERE id='sever'")
 
     def test_concurrent_confirmation_creates_one_document(self):
         version = self.preview()
+        authorization = payment_authorization(self.url, self.browser, version)
         cookie = next(iter(self.jar))
         def confirm(_):
             browser = build_opener()
             browser.addheaders = [("Cookie", f"{cookie.name}={cookie.value}")]
-            return self.chat("да", version, browser)
+            try:
+                return verify_authorization(self.url, browser, authorization)
+            except HTTPError as error:
+                with error:
+                    return error.code
         with ThreadPoolExecutor(2) as pool:
             first, second = pool.map(confirm, range(2))
-        self.assertEqual(first, second)
+        if isinstance(first, int):
+            first, second = second, first
+        self.assertEqual(second, 409)
         self.assertEqual(first["state"], "complete")
         self.assertEqual(self.chat("да", version), first)
         self.assertEqual(self.count_docs(), self.documents_before + 1)
@@ -145,7 +152,7 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         self.assertEqual(self.chat("да")["state"], "stale")
         preview = self.chat("Использовать выбранный счёт")["preview"]
         self.assertEqual(preview["details"]["payer_account"], "DEMO-BYN-1003")
-        response = self.chat("да", preview["version"])
+        response = authorize_payment(self.url, self.browser, preview["version"])
         for part in ["Недостаточно средств", "2480,50 BYN", "150,00 BYN"]:
             self.assertIn(part, response["message"])
         self.assertEqual(self.count_writes(), self.baseline)
@@ -154,12 +161,12 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         version = self.preview()
         self.sql("bank", "UPDATE documents SET amount_minor=11111 WHERE id='DEMO-PAY-002'")
         try:
-            revised = self.chat("да", version)["preview"]
+            revised = authorize_payment(self.url, self.browser, version)["preview"]
             self.assertNotEqual(version, revised["version"])
             self.assertEqual(revised["details"]["amount_minor"], 11111)
             self.assertEqual(self.chat("да", version)["state"], "stale")
             self.assertEqual(self.count_writes(), self.baseline)
-            reply = self.chat("да", revised["version"])
+            reply = authorize_payment(self.url, self.browser, revised["version"])
             self.assertIn("Принят в симуляции", reply["message"])
             self.assertIn("Исполнение пока не подтверждено", self.chat("Почему?")["message"])
         finally:
@@ -170,7 +177,7 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         self.sql("bank", """CREATE TRIGGER reject_fill BEFORE UPDATE OF purpose ON documents
                             BEGIN SELECT RAISE(ABORT,'simulated fill failure'); END""")
         try:
-            reply = self.chat("да", version)
+            reply = authorize_payment(self.url, self.browser, version)
             self.assertEqual(reply["state"], "stopped")
             self.assertIn("Черновик", reply["message"])
             self.assertIn("заполнение", self.chat("Почему?")["message"])
@@ -197,7 +204,7 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         self.sql("bank", """CREATE TRIGGER reject_signed AFTER UPDATE OF sign_key ON documents
             BEGIN UPDATE documents SET status_id=32 WHERE id=NEW.id; END""")
         try:
-            reply = self.chat("да", version)
+            reply = authorize_payment(self.url, self.browser, version)
             self.assertIn("Отклонён", reply["message"])
             self.assertIn("Отклонён", self.chat("Почему?")["message"])
             with self.browser.open(self.url + "/api/operations?client_id=demo&account=DEMO-BYN-1001") as resp:
@@ -212,7 +219,7 @@ class RepeatPaymentTest(DemoServices, unittest.TestCase):
         self.sql("bank", """CREATE TRIGGER alter_details AFTER UPDATE OF status_id ON documents
             WHEN NEW.status_id=20 BEGIN UPDATE documents SET purpose='Несовпадение' WHERE id=NEW.id; END""")
         try:
-            reply = self.chat("да", version)
+            reply = authorize_payment(self.url, self.browser, version)
             self.assertEqual(reply["state"], "stopped")
             self.assertIn("сверка", reply["message"])
             self.assertEqual(self.count_writes(), self.baseline + 2)

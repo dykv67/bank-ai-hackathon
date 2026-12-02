@@ -1,6 +1,10 @@
 package by.vadarod.demobank;
 
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -8,6 +12,7 @@ import android.content.res.AssetManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
@@ -18,6 +23,8 @@ import android.view.Gravity;
 import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -33,7 +40,6 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import org.json.JSONObject;
 
@@ -42,8 +48,11 @@ public final class BankActivity extends Activity {
     private static final String SHELL = "/mobile/";
     private static final String SETTINGS = "/mobile/settings";
     private static final int MIC_REQUEST = 41;
+    private static final int WEB_MIC_REQUEST = 43;
+    private static final int PAYMENT_NOTIFICATION = 42;
+    private static final String PAYMENT_CHANNEL = "payment-confirmation";
     private static final String CSP = "default-src 'self'; connect-src 'self'; object-src 'none'; "
-            + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+            + "base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'self'";
     private AssetManager assets;
     private WebView web;
     private LinearLayout root;
@@ -51,6 +60,9 @@ public final class BankActivity extends Activity {
     private volatile String origin;
     private boolean clearHistory;
     private SpeechRecognizer speech;
+    private boolean voiceRequested;
+    private int voiceAttempt;
+    private PermissionRequest pendingWebMic;
     private TextToSpeech tts;
     private boolean ttsReady;
     private String pendingSpeech;
@@ -98,9 +110,11 @@ public final class BankActivity extends Activity {
     static boolean backendRoute(String path, String method, boolean hasQuery) {
         if ("/api/operations".equals(path)) return "GET".equals(method);
         if (hasQuery) return false;
-        if ("/api/workspace".equals(path)) return "GET".equals(method);
+        if ("/api/workspace".equals(path) || "/api/notifications".equals(path)) return "GET".equals(method);
         return "POST".equals(method) && ("/api/chat".equals(path) || "/api/context".equals(path)
-                || "/api/payment-status".equals(path));
+                || "/api/payment-status".equals(path) || "/api/voice".equals(path)
+                || "/api/payment-confirmation/request".equals(path)
+                || "/api/payment-confirmation/verify".equals(path));
     }
 
     private WebResourceResponse intercept(WebResourceRequest request) {
@@ -158,6 +172,23 @@ public final class BankActivity extends Activity {
         settings.setGeolocationEnabled(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                if (!webAudioAllowed(request) || pendingWebMic != null) {
+                    request.deny();
+                } else if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED) {
+                    request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                } else {
+                    pendingWebMic = request;
+                    requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, WEB_MIC_REQUEST);
+                }
+            }
+
+            @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingWebMic == request) pendingWebMic = null;
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -184,13 +215,18 @@ public final class BankActivity extends Activity {
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
         web.addJavascriptInterface(new VoiceBridge(), "FormaVoice");
-        speech = SpeechRecognizer.createSpeechRecognizer(this);
-        speech.setRecognitionListener(new VoiceListener());
+        web.addJavascriptInterface(new NotificationBridge(), "FormaNotifications");
         tts = new TextToSpeech(this, status -> {
             if (status != TextToSpeech.SUCCESS) return;
-            int language = tts.setLanguage(new Locale("ru", "RU"));
-            ttsReady = language != TextToSpeech.LANG_MISSING_DATA
-                    && language != TextToSpeech.LANG_NOT_SUPPORTED;
+            if (tts.getVoices() != null) {
+                for (android.speech.tts.Voice voice : tts.getVoices()) {
+                    if ("ru".equals(voice.getLocale().getLanguage()) && !voice.isNetworkConnectionRequired()
+                            && tts.setVoice(voice) == TextToSpeech.SUCCESS) {
+                        ttsReady = true;
+                        break;
+                    }
+                }
+            }
             if (ttsReady && pendingSpeech != null) {
                 tts.speak(pendingSpeech, TextToSpeech.QUEUE_FLUSH, null, "assistant-reply");
                 pendingSpeech = null;
@@ -199,17 +235,79 @@ public final class BankActivity extends Activity {
         web.loadUrl(origin + SHELL);
     }
 
-    private final class VoiceBridge {
-        @JavascriptInterface public boolean available() {
-            return SpeechRecognizer.isRecognitionAvailable(BankActivity.this);
+    private boolean shellIsActive() {
+        String url = web == null ? null : web.getUrl();
+        if (url == null || settingsView != null || isFinishing()) return false;
+        Uri uri = Uri.parse(url);
+        return sameOrigin(uri) && SHELL.equals(uri.getEncodedPath()) && uri.getEncodedQuery() == null;
+    }
+
+    private boolean webAudioAllowed(PermissionRequest request) {
+        String[] capabilities = request.getResources();
+        return shellIsActive() && "assistant".equals(Uri.parse(web.getUrl()).getFragment())
+                && sameOrigin(request.getOrigin())
+                && capabilities.length == 1 && PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(capabilities[0]);
+    }
+
+    private final class NotificationBridge {
+        @JavascriptInterface public void show(String code, long expiresMillis) {
+            if (code == null || !code.matches("[0-9]{6}")) return;
+            runOnUiThread(() -> {
+                long remaining = expiresMillis - System.currentTimeMillis();
+                if (!shellIsActive() || remaining <= 0 || remaining > 180000) return;
+                NotificationManager manager = getSystemService(NotificationManager.class);
+                manager.createNotificationChannel(new NotificationChannel(PAYMENT_CHANNEL,
+                        "Подтверждение платежей", NotificationManager.IMPORTANCE_DEFAULT));
+                if (!manager.areNotificationsEnabled()) return;
+                Notification publicView = new Notification.Builder(BankActivity.this, PAYMENT_CHANNEL)
+                        .setSmallIcon(getApplicationInfo().icon).setContentTitle("Подтверждение платежа").build();
+                Intent reopen = new Intent(BankActivity.this, BankActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                PendingIntent open = PendingIntent.getActivity(BankActivity.this, PAYMENT_NOTIFICATION, reopen,
+                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                Notification notification = new Notification.Builder(BankActivity.this, PAYMENT_CHANNEL)
+                        .setSmallIcon(getApplicationInfo().icon).setContentTitle("Подтверждение платежа")
+                        .setContentText("Ваш код: " + code + ". Никому не сообщайте его.")
+                        .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(publicView)
+                        .setContentIntent(open).setTimeoutAfter(remaining).setAutoCancel(true).build();
+                try {
+                    manager.notify(PAYMENT_NOTIFICATION, notification);
+                } catch (SecurityException ignored) {
+                    // Android permissions can change while the same-app inbox remains available.
+                }
+            });
         }
 
-        @JavascriptInterface public void start() {
-            runOnUiThread(BankActivity.this::startVoice);
+        @JavascriptInterface public void clear() {
+            runOnUiThread(() -> {
+                if (shellIsActive()) getSystemService(NotificationManager.class).cancel(PAYMENT_NOTIFICATION);
+            });
+        }
+    }
+
+    private boolean localSpeechAvailable() {
+        return Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
+    }
+
+    private final class VoiceBridge {
+        @JavascriptInterface public boolean available() {
+            return localSpeechAvailable();
+        }
+
+        @JavascriptInterface public void start(int attempt) {
+            runOnUiThread(() -> {
+                cancelVoice();
+                voiceAttempt = attempt;
+                voiceRequested = true;
+                startVoice();
+            });
         }
 
         @JavascriptInterface public void stop() {
             runOnUiThread(BankActivity.this::stopVoice);
+        }
+
+        @JavascriptInterface public void cancel() {
+            runOnUiThread(BankActivity.this::cancelVoice);
         }
 
         @JavascriptInterface public void speak(String text) {
@@ -218,14 +316,20 @@ public final class BankActivity extends Activity {
 
         @JavascriptInterface public void stopSpeaking() {
             runOnUiThread(() -> {
+                pendingSpeech = null;
                 if (tts != null) tts.stop();
             });
         }
     }
 
     private final class VoiceListener implements RecognitionListener {
+        private final int attempt;
+
+        VoiceListener(int attempt) {
+            this.attempt = attempt;
+        }
         @Override public void onReadyForSpeech(Bundle params) {
-            emitVoice("start", null);
+            emitVoice(attempt, "start", null);
         }
 
         @Override public void onBeginningOfSpeech() {}
@@ -237,16 +341,16 @@ public final class BankActivity extends Activity {
         @Override public void onEndOfSpeech() {}
 
         @Override public void onError(int error) {
-            emitVoice("error", voiceErrorCode(error));
+            emitVoice(attempt, "error", voiceErrorCode(error));
         }
 
         @Override public void onResults(Bundle results) {
-            emitVoice("result", bestMatch(results));
+            emitVoice(attempt, "result", bestMatch(results));
         }
 
         @Override public void onPartialResults(Bundle partialResults) {
             String text = bestMatch(partialResults);
-            if (text != null) emitVoice("partial", text);
+            if (text != null) emitVoice(attempt, "partial", text);
         }
 
         @Override public void onEvent(int eventType, Bundle params) {}
@@ -273,22 +377,27 @@ public final class BankActivity extends Activity {
         }
     }
 
-    private void emitVoice(String type, String value) {
+    private void emitVoice(int attempt, String type, String value) {
         try {
             JSONObject event = new JSONObject();
             event.put("type", type);
+            event.put("attempt", attempt);
             if ("error".equals(type)) event.put("code", value == null ? "unavailable" : value);
             else if (value != null) event.put("text", value);
             final String script = "window.formaVoiceEvent && window.formaVoiceEvent(" + event + ");";
-            runOnUiThread(() -> web.evaluateJavascript(script, null));
+            runOnUiThread(() -> {
+                if (voiceRequested && attempt == voiceAttempt && shellIsActive())
+                    web.evaluateJavascript(script, null);
+            });
         } catch (Exception ignored) {
             // A failed voice event must not stop the WebView.
         }
     }
 
     private void startVoice() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            emitVoice("error", "unavailable");
+        if (!voiceRequested || !shellIsActive() || !localSpeechAvailable()
+                || !"assistant".equals(Uri.parse(web.getUrl()).getFragment())) {
+            emitVoice(voiceAttempt, "error", "unavailable");
             return;
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -297,8 +406,8 @@ public final class BankActivity extends Activity {
             return;
         }
         if (speech == null) {
-            speech = SpeechRecognizer.createSpeechRecognizer(this);
-            speech.setRecognitionListener(new VoiceListener());
+            speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+            speech.setRecognitionListener(new VoiceListener(voiceAttempt));
         }
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -309,8 +418,23 @@ public final class BankActivity extends Activity {
         try {
             speech.startListening(intent);
         } catch (RuntimeException error) {
-            emitVoice("error", "busy");
+            emitVoice(voiceAttempt, "error", "busy");
         }
+    }
+
+    private void cancelVoice() {
+        voiceRequested = false;
+        if (speech == null) return;
+        speech.cancel();
+        speech.destroy();
+        speech = null;
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        cancelVoice();
+        pendingSpeech = null;
+        if (tts != null) tts.stop();
     }
 
     private void stopVoice() {
@@ -323,7 +447,7 @@ public final class BankActivity extends Activity {
     }
 
     private void speakText(String text) {
-        if (text == null || text.trim().isEmpty()) return;
+        if (!shellIsActive() || text == null || text.trim().isEmpty()) return;
         if (!ttsReady || tts == null) {
             pendingSpeech = text;
             return;
@@ -333,9 +457,21 @@ public final class BankActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == WEB_MIC_REQUEST) {
+            PermissionRequest request = pendingWebMic;
+            pendingWebMic = null;
+            if (request != null) {
+                if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED && webAudioAllowed(request)) {
+                    request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                } else {
+                    request.deny();
+                }
+            }
+            return;
+        }
         if (requestCode != MIC_REQUEST) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startVoice();
-        else emitVoice("error", "not-allowed");
+        else emitVoice(voiceAttempt, "error", "not-allowed");
     }
 
     private int dp(int value) {
@@ -344,6 +480,7 @@ public final class BankActivity extends Activity {
 
     private void configure() {
         if (settingsView != null) return;
+        cancelVoice();
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setGravity(Gravity.TOP);
@@ -417,7 +554,7 @@ public final class BankActivity extends Activity {
             closeSettings();
             return;
         }
-        web.evaluateJavascript("(function(){var sheet=document.querySelector('dialog[open]');"
+        web.evaluateJavascript("(function(){var dialogs=document.querySelectorAll('dialog[open]');var sheet=dialogs[dialogs.length-1];"
                 + "if(!sheet)return false;sheet.close();return true;})()", closed -> {
             if ("true".equals(closed) || isFinishing()) return;
             if (web.canGoBack()) web.goBack();

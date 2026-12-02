@@ -19,7 +19,7 @@ from bank_client import Bank, BankError
 from model.intent import load
 from model.requests import Intent, forecast_horizon, forecast_period_reply, parse_message
 from security import bank_origin, service_credentials
-from service_support import DemoServices, cleanup_temporary, start_service
+from service_support import authorize_payment, DemoServices, cleanup_temporary, start_service
 from storage import connect
 from test_stage32 import browser, post
 from workflow import initialize, maintenance, set_write_pause
@@ -148,7 +148,7 @@ class MVPSecurityTest(DemoServices, unittest.TestCase):
         self.assertEqual(preview["details"]["amount_minor"], 47015)
         self.assertEqual(preview["details"]["purpose"], purpose)
         self.assertEqual(self.writes(), self.before)
-        result = self.chat("да", version=preview["version"])
+        result = authorize_payment(self.url, self.http, preview["version"])
         self.assertEqual(result["state"], "complete")
         self.assertEqual(sql(self.folder, "bank", "SELECT amount_minor,purpose,status_id FROM documents WHERE id=?",
                              (result["document_id"],)), [(47015, purpose, 17020)])
@@ -170,7 +170,7 @@ class MVPSecurityTest(DemoServices, unittest.TestCase):
 
     def test_cancel_after_submission_keeps_bank_status_and_audits_new_decision(self):
         version = self.preview()
-        completed = self.chat("да", version=version)
+        completed = authorize_payment(self.url, self.http, version)
         document = completed["document_id"]
         for request in ({}, {"version": version}):
             rejected = self.chat("Отмена", **request)
@@ -238,7 +238,7 @@ class MVPSecurityTest(DemoServices, unittest.TestCase):
         sql(self.folder, "bank", """CREATE TRIGGER final_sign_failure BEFORE UPDATE OF sign_key ON documents
             BEGIN SELECT RAISE(ABORT,'simulated signing failure'); END""")
         self.addCleanup(sql, self.folder, "bank", "DROP TRIGGER final_sign_failure")
-        stopped = self.chat("да", version=version)
+        stopped = authorize_payment(self.url, self.http, version)
         self.assertEqual(stopped["state"], "stopped")
         self.assertEqual(stopped["explanation"]["facts"]["bank_status_id"], 20)
         calls = [(s["method"], s["http_code"]) for s in stopped["explanation"]["steps"] if "method" in s]

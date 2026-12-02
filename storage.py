@@ -12,8 +12,13 @@ def connect(name: str, folder=None) -> sqlite3.Connection:
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = folder / f"{name}.sqlite"
     # Set permissions at creation. Existing files retain their operator-configured ACLs.
-    fd = os.open(file, os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(fd)
+    if not file.exists():
+        try:
+            fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            pass  # Another connection created it between the check and open.
+        else:
+            os.close(fd)
     db = sqlite3.connect(file, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")

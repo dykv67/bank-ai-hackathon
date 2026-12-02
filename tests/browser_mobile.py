@@ -10,6 +10,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from browser_confirmation import enter_code
 from service_support import ROOT, cleanup_temporary, start_service
 
 
@@ -105,7 +106,7 @@ def check_keyboard_and_entrance(page, url, reduced=False):
 
     send("Повтори платёж по УНП 000100012")
     preview = page.locator(".payment").last
-    confirm = preview.get_by_role("button", name="Подтвердить в симуляции")
+    confirm = preview.get_by_role("button", name="Получить код")
     expect(confirm).to_be_enabled()
     expect(message).to_be_focused()
     expect(tabs).to_be_hidden()
@@ -184,6 +185,40 @@ def check_full_chat(page, url, width, height):
     expect(page.get_by_role("button", name="Восстановить соединение")).to_be_visible()
 
 
+def check_business_and_voice(page, url):
+    page.add_init_script("""window.FormaVoice = {
+        available: () => true,
+        start: attempt => window.formaVoiceEvent({attempt, type: "result", text: "Повтори платёж Север Снаб"}),
+        stop: () => {},
+        cancel: () => {}
+    };""")
+    page.goto(url + "/#assistant")
+    field = page.locator("#message")
+    mic = page.get_by_role("button", name="Голосовой ввод")
+    mic.click()
+    expect(field).to_have_value("Повтори платёж Север Снаб")
+    expect(page.locator(".message.user")).to_have_count(0)
+    field.press("Enter")
+    expect(page.get_by_role("button", name="Получить код")).to_be_enabled()
+    expect(mic).to_be_disabled()
+
+    def ask(text, title):
+        cards = page.locator(".business-card")
+        expected = cards.count() + 1
+        field.fill(text)
+        field.press("Enter")
+        expect(cards).to_have_count(expected)
+        card = cards.last
+        expect(card.get_by_role("heading", name=title, exact=True)).to_be_visible()
+        return card
+
+    ask("Пульс бизнеса", "Пульс бизнеса")
+    scenario = ask("Что, если я завтра потрачу 500 BYN?", "Что, если?")
+    expect(scenario.get_by_role("slider")).to_be_visible()
+    ask("Добавь 100 BYN поступлений через неделю", "Что, если?")
+    ask("Какие расходы меня ждут в ближайшие две недели?", "Календарь расходов")
+
+
 def check_confirmed_payment_after_paging(page, url):
     page.goto(url + "/#operations")
     page.get_by_role("button", name="Более ранние").click()
@@ -192,7 +227,7 @@ def check_confirmed_payment_after_paging(page, url):
     message = page.locator("#message")
     message.fill("Повтори платёж по УНП 000100012")
     message.press("Enter")
-    page.get_by_role("button", name="Подтвердить в симуляции").click()
+    enter_code(page).click()
     result = page.locator(".result-card")
     expect(result).to_contain_text("Принят в симуляции")
     document = result.locator("small").inner_text()
@@ -269,10 +304,11 @@ def exercise(page, context, url, output):
     # Use an exact generated recipient such that the server can prepare a preview.
     message.fill("Повтори платёж по УНП 000100012")
     message.press("Enter")
-    confirm = page.get_by_role("button", name="Подтвердить в симуляции")
+    confirm = page.get_by_role("button", name="Получить код")
     expect(confirm).to_be_enabled()
+    submit = enter_code(page)
     context.set_offline(True)
-    confirm.click()
+    submit.click()
     expect(page.get_by_text("Решение могло дойти до сервера", exact=False)).to_be_visible()
     expect(confirm).to_be_disabled()
     expect(page.get_by_role("button", name="Проверить статус платежа")).to_be_visible()
@@ -316,6 +352,9 @@ def main():
                                             is_mobile=width < 750, has_touch=width < 750)
                     check_full_chat(page, url, width, height)
                     page.close()
+                voice_page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                check_business_and_voice(voice_page, url)
+                voice_page.close()
                 with closing(sqlite3.connect(path / "bank.sqlite")) as db:
                     assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
                 check_confirmed_payment_after_paging(context.new_page(), url)

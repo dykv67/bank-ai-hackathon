@@ -12,7 +12,8 @@ class VoiceUiTest(unittest.TestCase):
         self.assertIn('id="voice-input"', page)
         self.assertIn('id="voice-status"', page)
         self.assertIn('id="voice-output"', page)
-        self.assertIn("SpeechRecognition", script)
+        self.assertNotIn("webkitSpeechRecognition", script)
+        self.assertIn("onDeviceVoice", script)
         self.assertIn("speechSynthesis", script)
         self.assertIn("window.formaVoiceEvent", script)
         self.assertIn("MediaRecorder", script)
@@ -42,5 +43,5 @@ class VoiceUiTest(unittest.TestCase):
         script = (ROOT / "static" / "chat.js").read_text(encoding="utf-8")
         # Voice output must never bypass the existing confirmation flow.
         self.assertIn("submitDraft();", script)
-        self.assertIn("speakReply(reply.message);", script)
+        self.assertIn("speakReply(speechSummary(reply));", script)
         self.assertNotIn("voiceConfirm", script)

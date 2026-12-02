@@ -29,6 +29,7 @@
         </div>
         <div class="topbar-actions">
             <span class="badge" aria-label="Демо · Симуляция"><span class="badge-dot"></span> Демо<span class="badge-detail"> · Симуляция</span></span>
+            <button type="button" class="icon-button" id="notifications-toggle" aria-label="Уведомления" aria-haspopup="dialog"><i class="icon i-clock" aria-hidden="true"></i><span id="notification-dot" hidden></span></button>
             <button type="button" class="icon-button" id="settings-toggle" aria-label="Настройки"><i class="icon i-settings" aria-hidden="true"></i></button>
         </div>
     </div>
@@ -141,7 +142,26 @@
         <button class="example" type="button" data-prompt="Переведи денег"><i class="icon i-plus" aria-hidden="true"></i> Новый платёж</button>
         <button class="example" type="button" data-prompt="Хватит ли денег до конца месяца?"><i class="icon i-trend" aria-hidden="true"></i> Прогноз</button>
         <button class="example" type="button" data-prompt="Почему?"><i class="icon i-spark" aria-hidden="true"></i> Объяснить результат</button>
+        <button class="example" type="button" data-prompt="Пульс бизнеса"><i class="icon i-trend" aria-hidden="true"></i> Пульс бизнеса</button>
+        <button class="example" type="button" data-prompt="Какие расходы меня ждут в ближайшие две недели?"><i class="icon i-clock" aria-hidden="true"></i> Календарь расходов</button>
+        <button class="example" type="button" data-prompt="Что, если я завтра потрачу 500 BYN?"><i class="icon i-trend" aria-hidden="true"></i> Что, если?</button>
     </div>
+</dialog>
+<dialog id="payment-code" aria-labelledby="code-title">
+    <div class="section-heading"><h2 id="code-title">Подтверждение платежа</h2><button class="icon-button" id="code-close" type="button" aria-label="Закрыть подтверждение"><i class="icon i-close" aria-hidden="true"></i></button></div>
+    <p id="code-payment"></p>
+    <form id="code-form" class="confirmation-fields">
+        <label for="code-value">Шесть цифр из уведомления</label>
+        <input id="code-value" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
+        <p id="code-status" role="status"></p>
+        <button id="code-open-notification" class="secondary" type="button">Открыть уведомление</button>
+        <button id="code-resend" class="secondary" type="button">Запросить новый код</button>
+        <button id="code-submit" class="send" type="submit">Подтвердить кодом</button>
+    </form>
+</dialog>
+<dialog id="notifications" aria-labelledby="notifications-title">
+    <div class="section-heading"><h2 id="notifications-title">Уведомления</h2><button class="icon-button" id="notifications-close" type="button" aria-label="Закрыть уведомления"><i class="icon i-close" aria-hidden="true"></i></button></div>
+    <div id="notifications-content" class="confirmation-fields"></div>
 </dialog>
 </body>
 </html>
