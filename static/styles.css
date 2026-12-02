@@ -20,6 +20,7 @@
     --header-height: 65px;
     --nav-height: 64px;
     --viewport: 100vh;
+    --nav-covered: 0px;
 }
 @supports (height: 100dvh) { :root { --viewport: 100dvh; } }
 :root[data-theme="dark"] {
@@ -182,9 +183,26 @@ button:active:not(:disabled), .primary-link:active { transform: scale(.98); }
 .assistant-avatar { display: grid; place-items: center; width: 43px; height: 43px; flex: none; border-radius: 14px; background: var(--accent-soft); color: var(--accent); }
 .chat { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow); }
 #assistant .chat { height: calc(var(--viewport) - var(--header-height) - var(--nav-height) - 102px - env(safe-area-inset-bottom)); min-height: 290px; }
-body.keyboard .tabs { display: none; }
-body.keyboard #assistant .chat { height: calc(var(--viewport) - var(--header-height) - 88px); min-height: 177px; }
-body.keyboard main { padding-bottom: 8px; }
+@media (max-width: 749px) {
+    body.chat-active .tabs { transform: translateY(var(--nav-covered)); }
+    body.keyboard .tabs { visibility: hidden; }
+    body.chat-active .layout {
+        height: calc(var(--viewport) - var(--header-height) - env(safe-area-inset-top));
+        display: flex;
+        flex-direction: column;
+    }
+    body.chat-active main {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        padding-bottom: calc(var(--nav-height) - var(--nav-covered) + 10px + env(safe-area-inset-bottom));
+    }
+    #assistant { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    #assistant .assistant-heading, body.chat-active #notice { flex: none; }
+    #assistant .chat { flex: 1; height: auto; min-height: 0; }
+}
+.tabs a { transition: color 110ms var(--ease-out), background-color 110ms var(--ease-out); }
 .conversation { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; align-items: flex-start; gap: 11px; padding: 14px 12px; }
 .conversation > * { flex: none; }
 .message {
@@ -258,8 +276,7 @@ dialog::backdrop { background: #14251bb0; }
     .transaction-row { padding: 12px 15px; }
     .transaction-title strong, .transaction-amount strong { font-size: .92rem; }
     .context { font-size: .83rem; }
-    #assistant .chat, body.keyboard #assistant .chat { height: calc(var(--viewport) - 191px); min-height: 340px; }
-    body.keyboard .tabs { display: grid; }
+    #assistant .chat { height: calc(var(--viewport) - 191px); min-height: 340px; }
     .conversation { padding: 19px; }
     .composer { padding: 10px 16px; }
     .decision { grid-template-columns: minmax(0, 1fr) auto; }

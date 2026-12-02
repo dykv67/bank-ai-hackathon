@@ -13,6 +13,8 @@ let activePreviewCard;
 let followChat = true;
 let chatFrame = 0;
 let chatTarget;
+let scrollRequested = false;
+let viewportDirty = false;
 const settings = $("#settings");
 const paymentDecisions = /^(да|подтверждаю|подтвердить в симуляции|нет|отмена|отмени)[.! ]*$/i;
 
@@ -62,12 +64,14 @@ async function api(url, data) {
 
 function notice(message = "", retry = false) {
     const bar = $("#notice");
+    const revealError = retry && (bar.hidden || bar.firstChild.textContent !== message);
     bar.hidden = !message;
     bar.textContent = message;
     if (retry) {
         const button = element("button", "Восстановить соединение", "secondary");
         button.onclick = bootstrap;
         bar.append(button);
+        if (revealError) appear(bar);
     }
 }
 
@@ -88,17 +92,41 @@ conversation.addEventListener("scroll", () => {
     followChat = conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop < 48;
 }, {passive: true});
 
-function scheduleChatScroll(target = null) {
-    if (activeSection !== "assistant" || !followChat) return;
-    chatTarget = target;
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+function appear(node, duration = 170) {
+    if (!node.animate || reducedMotion.matches) return;
+    node.animate(
+        [{opacity: .65, transform: "translateY(5px)"}, {opacity: 1, transform: "translateY(0)"}],
+        {duration, easing: "cubic-bezier(.2, .7, .3, 1)"}
+    );
+}
+
+function animateChat(nodes) {
+    if (activeSection !== "assistant") return;
+    for (const node of nodes) {
+        appear(node, node.classList.contains("payment") ? 210 : 170);
+    }
+}
+
+function queueChatFrame() {
     if (chatFrame) return;
     chatFrame = requestAnimationFrame(() => {
         chatFrame = 0;
-        if (activeSection === "assistant" && followChat) {
+        const resized = viewportDirty && layoutKeyboard();
+        viewportDirty = false;
+        if ((scrollRequested || resized) && activeSection === "assistant" && followChat) {
             conversation.scrollTop = chatTarget ? chatTarget.offsetTop : conversation.scrollHeight;
         }
+        scrollRequested = false;
         chatTarget = null;
     });
+}
+
+function scheduleChatScroll(target = null) {
+    if (activeSection !== "assistant" || !followChat) return;
+    chatTarget = target;
+    scrollRequested = true;
+    queueChatFrame();
 }
 
 function appendChat(fragment, target) {
@@ -397,9 +425,11 @@ async function send(message, version = activeVersion, recheck = false) {
     const request = document.createDocumentFragment();
     const pending = messageNode("Обрабатываю запрос…", "assistant");
     pending.classList.add("pending");
-    request.append(messageNode(message, "user"), pending);
+    const userMessage = messageNode(message, "user");
+    request.append(userMessage, pending);
     followChat = true;
     appendChat(request);
+    animateChat([userMessage]);
     try {
         const reply = recheck ? await api("/api/payment-status", context) :
             await api("/api/chat", {message, context, version, awaiting_supplier: awaitingSupplier});
@@ -419,9 +449,9 @@ async function send(message, version = activeVersion, recheck = false) {
             ]));
         }
         const forecastCard = reply.forecast && showForecast(reply.forecast, reply.forecast_details);
-        if (reply.preview) response.append(showPreview(reply.preview));
+        const previewCard = reply.preview && showPreview(reply.preview);
+        if (previewCard) response.append(previewCard);
         if (forecastCard) response.append(forecastCard);
-        if (reply.preview || reply.forecast || reply.state) input.blur();
         if (reply.explanation) response.append(showExplanation(reply.explanation, reply.explanation_details));
         if (reply.document_id && reply.explanation && reply.explanation.facts.bank_status) {
             const result = element("article", null, "result-card");
@@ -432,8 +462,10 @@ async function send(message, version = activeVersion, recheck = false) {
         if (reply.message.includes("Использовать выбранный счёт")) {
             response.append(addAccountChoice());
         }
+        const incoming = Array.from(response.children);
         pending.replaceWith(response);
-        scheduleChatScroll(forecastCard);
+        scheduleChatScroll(forecastCard || (keyboardOpen && previewCard));
+        animateChat(incoming);
         if (decisionRequest || recheck || reply.state || reply.document_id) {
             invalidateOperations(Boolean(reply.document_id));
             loadVisibleOperations();
@@ -454,6 +486,7 @@ async function send(message, version = activeVersion, recheck = false) {
         }
         failure.classList.add("failure");
         pending.replaceWith(failure);
+        animateChat([failure]);
         scheduleChatScroll();
         if (error.connection || decisionRequest || error.status === 409) notice(error.message, true);
     } finally {
@@ -504,8 +537,10 @@ async function changeSelection(selection) {
             else if (result.followup.message.includes("Использовать выбранный счёт")) fragment.append(addAccountChoice());
             if (result.followup.explanation) fragment.append(showExplanation(result.followup.explanation, false));
         }
+        const incoming = Array.from(fragment.children);
         replaceChildren(conversation, fragment);
         scheduleChatScroll();
+        if (result.followup) animateChat(incoming);
         notice();
         invalidateOperations(true);
         loadVisibleOperations();
@@ -551,6 +586,7 @@ function readState(node, className, message, retry) {
         status.append(button);
     }
     replaceChildren(node, status);
+    if (retry) appear(status);
 }
 
 const pagePositions = {};
@@ -672,6 +708,8 @@ function navigate() {
     if (id === activeSection) return;
     if (activeSection) pagePositions[activeSection] = window.scrollY;
     activeSection = id;
+    document.body.classList.toggle("chat-active", id === "assistant");
+    queueKeyboardLayout();
     for (const section of sections) section.hidden = section.id !== id;
     for (const link of tabs) {
         if (link.hash === "#" + id) link.setAttribute("aria-current", "page");
@@ -684,7 +722,10 @@ function navigate() {
 }
 
 function showSettings() {
-    if (!settings.open) settings.showModal();
+    if (!settings.open) {
+        settings.showModal();
+        appear(settings);
+    }
 }
 
 profileSelect.onchange = () => changeSelection({client_id: profileSelect.value});
@@ -695,7 +736,6 @@ $("#switch-account").onclick = () => { showSettings(); accountSelect.focus(); };
 $("#native-settings").hidden = location.pathname !== "/mobile/";
 $("#message-form").onsubmit = event => { event.preventDefault(); send(input.value.trim()); };
 document.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => {
-    input.blur();
     if (b.closest(".quick-actions")) {
         location.hash = "#assistant";
         navigate();
@@ -731,25 +771,31 @@ if (systemTheme.addEventListener) systemTheme.addEventListener("change", applyTh
 applyTheme();
 
 const viewport = window.visualViewport;
-let restHeight = viewport ? viewport.height : window.innerHeight;
-let keyboardFrame = 0, viewportHeight, viewportWidth, keyboardOpen = false;
+let restHeight, viewportHeight, viewportWidth, keyboardOpen = false;
+let navTaken = 0;
 function layoutKeyboard() {
-    keyboardFrame = 0;
     const height = Math.round(viewport ? viewport.height : window.innerHeight);
-    const width = Math.round(viewport ? viewport.width : window.innerWidth);
-    const focused = document.activeElement === input;
-    if (!focused || width !== viewportWidth) restHeight = height;
-    const keyboard = focused && restHeight - height > 90;
-    viewportWidth = width;
-    if (keyboard === keyboardOpen && height === viewportHeight) return;
+    const width = Math.round(window.innerWidth);
+    const editing = activeSection === "assistant" && (document.activeElement === input || keyboardOpen);
+    if (!editing || width !== viewportWidth || height > restHeight) restHeight = height;
+    const inset = editing ? Math.max(0, restHeight - height) : 0;
+    // Keep using the actual visible height throughout dismissal, even if the input has blurred.
+    const keyboard = inset > (keyboardOpen ? 24 : 90);
+    const covered = editing ? Math.min(64, inset) : 0;
+    const changed = height !== viewportHeight || covered !== navTaken;
     if (keyboard !== keyboardOpen) document.body.classList.toggle("keyboard", keyboard);
     if (height !== viewportHeight) document.documentElement.style.setProperty("--viewport", height + "px");
+    if (covered !== navTaken) document.documentElement.style.setProperty("--nav-covered", covered + "px");
+    viewportWidth = width;
     viewportHeight = height;
     keyboardOpen = keyboard;
-    if (!chatTarget) scheduleChatScroll();
+    navTaken = covered;
+    return changed;
 }
+
 function queueKeyboardLayout() {
-    if (!keyboardFrame) keyboardFrame = requestAnimationFrame(layoutKeyboard);
+    viewportDirty = true;
+    queueChatFrame();
 }
 window.addEventListener("resize", queueKeyboardLayout);
 if (viewport) viewport.addEventListener("resize", queueKeyboardLayout);

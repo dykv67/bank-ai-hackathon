@@ -1,5 +1,6 @@
 """Exercise the redesigned shell against the real local API, optionally capturing screens."""
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -76,6 +77,60 @@ def check_chat_scroll(page, message):
     page.get_by_role("link", name="Главная", exact=True).click()
     page.get_by_role("link", name="Помощник", exact=True).click()
     assert abs(conversation.evaluate("(node) => node.scrollTop") - position) < 3
+
+
+def check_keyboard_and_entrance(page, url, reduced=False):
+    page.emulate_media(reduced_motion="reduce" if reduced else "no-preference")
+    page.add_init_script("""(() => {
+        const original = Element.prototype.animate;
+        Element.prototype.animate = function (...args) {
+            this.dataset.entryCount = Number(this.dataset.entryCount || 0) + 1;
+            return original.apply(this, args);
+        };
+    })()""")
+    page.goto(url + "/#assistant")
+    message = page.locator("#message")
+    tabs = page.locator(".tabs")
+    expect(page.get_by_role("button", name="Прогноз", exact=True)).to_be_enabled()
+    message.focus()
+    for height in (800, 720, 470):
+        page.set_viewport_size({"width": 390, "height": height})
+        expect(page.locator("html")).to_have_attribute("style", re.compile(f"--viewport: {height}px"))
+        expect(message).to_be_in_viewport(ratio=1)
+    expect(tabs).to_be_hidden()
+
+    def send(text):
+        message.fill(text)
+        message.press("Enter")
+
+    send("Повтори платёж по УНП 000100012")
+    preview = page.locator(".payment").last
+    confirm = preview.get_by_role("button", name="Подтвердить в симуляции")
+    expect(confirm).to_be_enabled()
+    expect(message).to_be_focused()
+    expect(tabs).to_be_hidden()
+    confirm.scroll_into_view_if_needed()
+    expect(confirm).to_be_in_viewport(ratio=1)
+    count = 0 if reduced else 1
+    assert preview.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
+    assert page.locator(".message.user").last.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
+    expect(message).to_be_focused()
+
+    for height in (580, 750, 844):
+        page.set_viewport_size({"width": 390, "height": height})
+        expect(page.locator("html")).to_have_attribute("style", re.compile(f"--viewport: {height}px"))
+        expect(message).to_be_in_viewport(ratio=1)
+    expect(tabs).to_be_visible()
+    for _ in range(2):
+        page.get_by_role("link", name="Главная", exact=True).click()
+        page.get_by_role("link", name="Помощник", exact=True).click()
+        expect(page.locator("#assistant")).to_be_visible()
+    assert preview.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
+
+    send("Хватит ли денег до конца месяца?")
+    forecast = page.locator(".payment").filter(has=page.locator(".forecast-chart")).last
+    expect(forecast).to_be_visible()
+    assert forecast.evaluate("(node) => Number(node.dataset.entryCount || 0)") == count
 
 
 def check_confirmed_payment_after_paging(page, url):
@@ -194,6 +249,10 @@ def main():
                 context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
                 exercise(context.new_page(), context, url, output)
                 check_history_navigation(context.new_page(), url)
+                for reduced in (False, True):
+                    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                    check_keyboard_and_entrance(page, url, reduced)
+                    page.close()
                 with closing(sqlite3.connect(path / "bank.sqlite")) as db:
                     assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 0
                 check_confirmed_payment_after_paging(context.new_page(), url)
@@ -202,7 +261,7 @@ def main():
         with closing(sqlite3.connect(path / "bank.sqlite")) as db:
             assert db.execute("SELECT COUNT(*) FROM write_calls").fetchone()[0] == 3
     print("Mobile Chromium: dashboard, account switching, theme, pagination, chart, keyboard,")
-    print("safe reconnect, deduplicated history loads, preserved scroll positions and fresh payment history passed")
+    print("safe reconnect, preserved scroll positions, fresh payment history, single entry and reduced motion passed")
 
 
 if __name__ == "__main__":

@@ -55,9 +55,9 @@ Start-Process 'http://127.0.0.1:3000/'
 
 ## Android
 
-[Скачать «Форма» v1.0.1](https://github.com/dykv67/bank-ai-hackathon/blob/android-apk/v1.0.1/bank-beta.apk) · [SHA-256 и исходный коммит](https://github.com/dykv67/bank-ai-hackathon/tree/android-apk/v1.0.1) · [Резервная v1.0.0](https://github.com/dykv67/bank-ai-hackathon/tree/android-apk/v1.0.0)
+[Скачать «Форма» v1.0.2](https://github.com/dykv67/bank-ai-hackathon/blob/android-apk/v1.0.2/bank-beta.apk) · [SHA-256 и исходный коммит](https://github.com/dykv67/bank-ai-hackathon/tree/android-apk/v1.0.2) · [Резервная v1.0.1](https://github.com/dykv67/bank-ai-hackathon/tree/android-apk/v1.0.1)
 
-Установите v1.0.1 поверх опубликованной v1.0.0. У них общий демонстрационный ключ подписи, настройки подключения сохраняются. В v1.0.1 включено аппаратное ускорение WebView. [Замеры и проверка производительности](docs/performance-1.0.1.md)
+Установите v1.0.2 поверх опубликованной v1.0.1. У них общий демонстрационный ключ подписи, настройки подключения сохраняются. Мобильный чат подстраивается под видимую область при работе с клавиатурой, а новые карточки появляются с учётом системной настройки уменьшенного движения. [Установка и проверки](docs/final-delivery.md)
 
 Клиент «Форма» для Android 8.0+ содержит интерфейс, стили, JavaScript и иконки внутри APK. WebView загружает локальную оболочку, а запросы к API отправляет серверу приложения в том же origin. Сервер вызывает mock API. Установите JDK 21, `zip`, Android SDK Platform 35, Build Tools 35.0.0 и Platform Tools. Из корня репозитория выполните:
 
