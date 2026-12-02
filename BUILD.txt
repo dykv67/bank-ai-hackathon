@@ -1,0 +1,8 @@
+Source: 8e7595e35e6e3f669aeae032ad58329946b9566b
+https://github.com/dykv67/bank-ai-hackathon/commit/8e7595e35e6e3f669aeae032ad58329946b9566b
+Android: v1.2.0-test
+Version code: 10
+Package: by.vadarod.demobank.v120test
+Test signing certificate, separate install alongside the previous app.
+Backend: use the same source commit; do not connect to a previous version for payment confirmation.
+See docs/v1.2.0-acceptance.md for installation and connection.
