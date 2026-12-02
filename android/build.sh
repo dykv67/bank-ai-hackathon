@@ -11,7 +11,7 @@ mkdir "$work/classes" "$work/dex"
 java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -source 8 -target 8 -classpath "$platform" -d "$work/classes" src/*.java
 (cd "$work/classes" && zip -q -r "$work/classes.jar" .)
 "$bt/d8" --min-api 26 --lib "$platform" --output "$work/dex" "$work/classes.jar"
-"$bt/aapt" package -f -M AndroidManifest.xml -I "$platform" -F "$work/base.apk"
+"$bt/aapt" package -f -M AndroidManifest.xml -S res -A ../static -I "$platform" -F "$work/base.apk"
 (cd "$work/dex" && zip -q "$work/base.apk" classes.dex)
 "$bt/zipalign" -f 4 "$work/base.apk" "$work/aligned.apk"
 key="$PWD/build/beta-debug.p12"

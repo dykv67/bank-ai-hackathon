@@ -1,23 +1,46 @@
 package by.vadarod.demobank;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
+import android.content.res.AssetManager;
+import android.graphics.Color;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
-import android.webkit.*;
-import android.widget.*;
+import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.URI;
+import java.util.HashMap;
+import java.util.Map;
 
 public final class BankActivity extends Activity {
+    private static final String DEFAULT_ORIGIN = "http://10.0.2.2:3000";
+    private static final String SHELL = "/mobile/";
+    private static final String SETTINGS = "/mobile/settings";
+    private static final String CSP = "default-src 'self'; connect-src 'self'; object-src 'none'; "
+            + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    private AssetManager assets;
     private WebView web;
-    private LinearLayout offline;
-    private String origin;
+    private LinearLayout root;
+    private View settingsView;
+    private volatile String origin;
+    private boolean clearHistory;
 
-    private static String localOrigin(String value) {
+    static String localOrigin(String value) {
         URI uri = URI.create(value.trim());
         String scheme = uri.getScheme();
         String host = uri.getHost();
@@ -48,94 +71,170 @@ public final class BankActivity extends Activity {
         return origin.equals(uri.getScheme() + "://" + uri.getEncodedAuthority());
     }
 
+    static String bundledAsset(String path, String method, boolean hasQuery) {
+        if (hasQuery || !"GET".equals(method)) return null;
+        if (SHELL.equals(path)) return "index.html";
+        if (path.matches("/static/(?:chat\\.js|styles\\.css|icons/[a-z]+\\.png)")) {
+            return path.substring("/static/".length());
+        }
+        return null;
+    }
+
+    static boolean backendRoute(String path, String method, boolean hasQuery) {
+        if ("/api/operations".equals(path)) return "GET".equals(method);
+        if (hasQuery) return false;
+        if ("/api/workspace".equals(path)) return "GET".equals(method);
+        return "POST".equals(method) && ("/api/chat".equals(path) || "/api/context".equals(path)
+                || "/api/payment-status".equals(path));
+    }
+
+    private WebResourceResponse intercept(WebResourceRequest request) {
+        Uri uri = request.getUrl();
+        if (!sameOrigin(uri)) return denied();
+        String path = uri.getEncodedPath();
+        String method = request.getMethod();
+        boolean hasQuery = uri.getEncodedQuery() != null;
+        if (path == null) return denied();
+        String asset = bundledAsset(path, method, hasQuery);
+        if (asset != null) {
+            String type = asset.endsWith(".html") ? "text/html" : asset.endsWith(".css") ? "text/css"
+                    : asset.endsWith(".js") ? "application/javascript" : "image/png";
+            try {
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Content-Security-Policy", CSP);
+                headers.put("Cache-Control", "no-store");
+                headers.put("X-Content-Type-Options", "nosniff");
+                headers.put("Referrer-Policy", "no-referrer");
+                headers.put("X-Frame-Options", "DENY");
+                return new WebResourceResponse(type, type.equals("image/png") ? null : "UTF-8",
+                        200, "OK", headers, assets.open(asset));
+            } catch (IOException error) {
+                return denied();
+            }
+        }
+        if (!request.isForMainFrame() && backendRoute(path, method, hasQuery)) return null;
+        return denied();
+    }
+
+    private static WebResourceResponse denied() {
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", new HashMap<>(),
+                new ByteArrayInputStream(new byte[0]));
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        assets = getAssets();
         try {
-            origin = localOrigin(getPreferences(Context.MODE_PRIVATE).getString("server", "http://10.0.2.2:3000"));
+            origin = localOrigin(getPreferences(Context.MODE_PRIVATE).getString("server", DEFAULT_ORIGIN));
         } catch (IllegalArgumentException ex) {
-            origin = "http://10.0.2.2:3000";
+            origin = DEFAULT_ORIGIN;
         }
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        Button settings = new Button(this);
-        settings.setText("Настроить сервер");
-        settings.setOnClickListener(v -> configure());
-        root.addView(settings, -1, -2);
-        offline = new LinearLayout(this);
-        offline.setOrientation(LinearLayout.VERTICAL);
-        TextView error = new TextView(this);
-        error.setText("Демо · Симуляция\nСервер недоступен. Проверьте адрес и соединение.");
-        offline.addView(error);
-        Button retry = new Button(this);
-        retry.setText("Повторить подключение");
-        retry.setOnClickListener(v -> openHome());
-        offline.addView(retry);
-        root.addView(offline);
+        root.setBackgroundColor(Color.rgb(245, 246, 239));
         web = new WebView(this);
-        web.getSettings().setJavaScriptEnabled(true);
-        web.getSettings().setAllowFileAccess(false);
-        web.getSettings().setAllowContentAccess(false);
-        web.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        web.getSettings().setGeolocationEnabled(false);
+        web.setBackgroundColor(Color.rgb(245, 246, 239));
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setGeolocationEnabled(false);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
-        web.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
         web.setWebViewClient(new WebViewClient() {
-            @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req) {
-                return !sameOrigin(req.getUrl());
+            @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (!request.isForMainFrame() || !sameOrigin(uri) || uri.getEncodedQuery() != null) return true;
+                if (SETTINGS.equals(uri.getEncodedPath())) {
+                    configure();
+                    return true;
+                }
+                return !SHELL.equals(uri.getEncodedPath());
             }
-            @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest req) {
-                if (sameOrigin(req.getUrl())) return null;
-                return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+            @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest request) {
+                return intercept(request);
             }
             @Override public void onReceivedSslError(WebView w, SslErrorHandler handler, SslError error) {
                 handler.cancel();
-                disconnected();
             }
-            @Override public void onReceivedError(WebView w, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) disconnected();
-            }
-            @Override public void onReceivedHttpError(WebView w, WebResourceRequest req, WebResourceResponse res) {
-                if (req.isForMainFrame() && res.getStatusCode() >= 400) disconnected();
+            @Override public void onPageFinished(WebView w, String url) {
+                if (clearHistory && url.equals(origin + SHELL)) {
+                    clearHistory = false;
+                    w.clearHistory();
+                }
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
-        openHome();
+        web.loadUrl(origin + SHELL);
     }
 
-    private void disconnected() {
-        web.setVisibility(View.GONE);
-        offline.setVisibility(View.VISIBLE);
-    }
-
-    private void openHome() {
-        offline.setVisibility(View.GONE);
-        web.setVisibility(View.VISIBLE);
-        web.loadUrl(origin + "/");
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private void configure() {
+        if (settingsView != null) return;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setGravity(Gravity.TOP);
+        form.setPadding(dp(20), dp(12), dp(20), dp(16));
+        form.setBackgroundColor(Color.rgb(245, 246, 239));
+        Button back = new Button(this);
+        back.setText("Назад");
+        back.setOnClickListener(v -> closeSettings());
+        form.addView(back, -2, -2);
+        TextView title = new TextView(this);
+        title.setText("Настройки подключения");
+        title.setTextColor(Color.rgb(23, 36, 30));
+        title.setTextSize(25);
+        title.setPadding(0, dp(18), 0, dp(12));
+        form.addView(title);
+        TextView hint = new TextView(this);
+        hint.setText("Укажите локальный адрес сервера приложения.");
+        hint.setTextColor(Color.rgb(60, 83, 68));
+        form.addView(hint);
         EditText input = new EditText(this);
         input.setSingleLine();
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setText(origin);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Адрес сервера приложения")
-            .setView(input).setNegativeButton("Отмена", null).setPositiveButton("Подключиться", null).create();
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        input.setContentDescription("Адрес сервера");
+        form.addView(input, -1, -2);
+        Button save = new Button(this);
+        save.setText("Подключиться");
+        save.setOnClickListener(v -> {
             try {
-                origin = localOrigin(input.getText().toString());
+                String selected = localOrigin(input.getText().toString());
+                boolean changed = !origin.equals(selected);
+                origin = selected;
                 getPreferences(Context.MODE_PRIVATE).edit().putString("server", origin).apply();
-                dialog.dismiss();
-                openHome();
+                closeSettings();
+                if (changed) {
+                    web.stopLoading();
+                    clearHistory = true;
+                    web.loadUrl(origin + SHELL);
+                }
             } catch (IllegalArgumentException ex) {
-                input.setError("Введите локальный IP-адрес, например http://192.168.1.10:3000");
+                input.setError("Укажите локальный IP-адрес, например http://192.168.1.10:3000");
             }
         });
+        form.addView(save, -1, -2);
+        settingsView = form;
+        web.setVisibility(View.GONE);
+        root.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private void closeSettings() {
+        root.removeView(settingsView);
+        settingsView = null;
+        web.setVisibility(View.VISIBLE);
     }
 
     @Override public void onBackPressed() {
-        if (web.canGoBack() && web.getVisibility() == View.VISIBLE) web.goBack();
+        if (settingsView != null) closeSettings();
+        else if (web.canGoBack()) web.goBack();
         else super.onBackPressed();
     }
 }

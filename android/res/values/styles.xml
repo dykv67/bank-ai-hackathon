@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.Forma" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#f5f6ef</item>
+        <item name="android:statusBarColor">#f5f6ef</item>
+        <item name="android:navigationBarColor">#ffffff</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#205542</item>
+    </style>
+</resources>
