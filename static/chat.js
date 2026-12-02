@@ -83,7 +83,9 @@ function showPreview(preview) {
     const d = preview.details;
     const card = paymentCard(d.supplier, d.amount_minor, d.currency, [
         ["Назначение", d.purpose], ["Счёт списания", d.payer_account], ["Счёт получателя", d.recipient_account],
-        ["Исходный счёт", preview.source_account], ["УНП получателя", d.unp], ["Источник реквизитов", preview.source + " от " + date(preview.source_date)],
+        ...(preview.source_account ? [["Исходный счёт", preview.source_account]] : []),
+        ["УНП получателя", d.unp],
+        ["Источник реквизитов", preview.source + (preview.source_date ? " от " + date(preview.source_date) : "")],
     ]);
     card.prepend(element("p", "Локальное превью · ожидает решения. Записи в банк ещё не было."));
     const actions = element("div", null, "decision");
@@ -114,6 +116,7 @@ const explanationReasons = {
     confirmation_required: "Нужно решение по этой версии", bank_rejected: "Банк отклонил документ",
     second_signature_required: "Ожидается дополнительная подпись",
     unconfirmed_write: "Результат записи не удалось подтвердить", unknown_bank_status: "Статус подписания не подтверждён",
+    emergency_stop: "Запись приостановлена оператором", policy_override: "Сработала серверная политика",
 };
 
 function showExplanation(explanation, open) {
@@ -253,7 +256,7 @@ function resetChat() {
     addMessage("Какой платёж найти или повторить?", "assistant");
 }
 
-async function send(message, version = activeVersion) {
+async function send(message, version = activeVersion, recheck = false) {
     if (busy || !message || !context) return;
     busy = true;
     updateControls();
@@ -262,7 +265,9 @@ async function send(message, version = activeVersion) {
     const pending = addMessage("Обрабатываю запрос…", "assistant");
     let forecastCard;
     try {
-        const reply = await api("/api/chat", {message, context, version, awaiting_supplier: awaitingSupplier});
+        const reply = recheck ? await api("/api/payment-status", context) :
+            await api("/api/chat", {message, context, version, awaiting_supplier: awaitingSupplier});
+        $("#review-status").hidden = !reply.can_recheck;
         if (reply.state || reply.version !== activeVersion) clearPreview();
         awaitingSupplier = reply.awaiting_supplier;
         input.placeholder = awaitingSupplier ? "Название поставщика или УНП" : "Напишите сообщение";
@@ -311,6 +316,7 @@ function updateControls() {
 function showContext(data) {
     profile = data.profile;
     context = data.context;
+    $("#review-status").hidden = !data.can_recheck;
     profileSelect.value = profile.id;
     replaceChildren(accountSelect, ...profile.accounts.map(a => new Option(a.title + " · " + a.number, a.number)));
     accountSelect.value = context.account;
@@ -405,6 +411,7 @@ profileSelect.onchange = () => changeSelection({client_id: profileSelect.value})
 accountSelect.onchange = () => changeSelection({client_id: context.client_id, account: accountSelect.value});
 $("form").onsubmit = event => { event.preventDefault(); send(input.value.trim()); };
 document.querySelectorAll(".example").forEach(b => b.onclick = () => send(b.textContent));
+$("#review-status").onclick = event => send(event.currentTarget.textContent, activeVersion, true);
 window.addEventListener("hashchange", navigate);
 resetChat();
 updateControls();

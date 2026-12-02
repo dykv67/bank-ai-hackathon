@@ -57,6 +57,14 @@ def exercise(page, url):
     expect(why).to_contain_text("Укажите будущую дату")
     expect(why).not_to_contain_text("Чтение страницы истории счёта")
     assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+    new_payment = send("Переведи 480 BYN Север Снаб. Назначение: <em>Новый расчёт</em>")
+    expect(page.get_by_text("Проверьте реквизиты нового платежа.", exact=True)).to_be_visible()
+    expect(page.locator(".payment dd").filter(has_text="<em>Новый расчёт</em>")).to_be_visible()
+    expect(page.locator(".conversation em")).to_have_count(0)
+    new_payment.locator(":scope > summary").click()
+    expect(new_payment).to_contain_text("Новый платёж")
+    page.get_by_role("button", name="Отмена", exact=True).last.click()
+    expect(page.get_by_text("Платёж отменён.", exact=True)).to_be_visible()
 
 
 def verify_fill_error(page, url):
@@ -73,6 +81,17 @@ def verify_fill_error(page, url):
     skipped = breakdown.locator("li[data-state=skipped]").filter(has_text="Запрос на имитацию подписания")
     expect(skipped).to_contain_text("Не выполнено")
     expect(skipped.get_by_text("Выполнено", exact=True)).to_have_count(0)
+
+
+def verify_completed_payment(page, url):
+    page.goto(url + "/#assistant")
+    field = page.locator("#message")
+    field.fill("Переведи 480 BYN Север Снаб. Назначение: Демонстрация")
+    field.press("Enter")
+    page.get_by_role("button", name="Подтвердить в симуляции").click()
+    expect(page.get_by_text("Исполнение пока не подтверждено", exact=False)).to_be_visible()
+    page.get_by_role("link", name="Операции", exact=True).click()
+    expect(page.locator("#operations").get_by_text("Демонстрация", exact=True)).to_be_visible()
 
 
 def main():
@@ -102,10 +121,16 @@ def main():
                 page = browser.new_page(viewport={"width": 360, "height": 640})
                 verify_fill_error(page, url)
                 print("360×640: HTTP 500 and skipped signing passed")
+                with closing(sqlite3.connect(path / "bank.sqlite")) as db, db:
+                    db.execute("DROP TRIGGER browser_fill")
+                page = browser.new_page(viewport={"width": 360, "height": 640})
+                verify_completed_payment(page, url)
+                print("360×640: new payment approved and shown in account history")
             finally:
                 browser.close()
         with closing(sqlite3.connect(path / "bank.sqlite")) as db:
-            assert db.execute("SELECT method FROM write_calls ORDER BY seq").fetchall() == [("POST",), ("PATCH",)]
+            assert db.execute("SELECT method FROM write_calls ORDER BY seq").fetchall() == [
+                ("POST",), ("PATCH",), ("POST",), ("PATCH",), ("POST",)]
 
 
 if __name__ == "__main__":
