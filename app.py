@@ -2,6 +2,7 @@ import json
 import re
 import time
 from datetime import date
+from decimal import Decimal
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -19,7 +20,6 @@ from audit import Audit
 from model.intent import VERSION as MODEL_VERSION, load
 from model.requests import (EARLIER, FORECAST_WHY, SUPPORT, Intent, PaymentQuery, forecast_horizon,
                             forecast_period_reply, normalize, parse_message)
-import time
 
 import business
 import confirmation
@@ -739,7 +739,7 @@ def resolve_business(db, session, bank, scenario, message):
                 change = result["difference_minor"]
                 direction = "больше" if change > 0 else "меньше"
                 answer = ("Гипотетические изменения не меняют баланс банка. "
-                          + (f"Остаток по сценарию {direction} базового на {abs(change) / 100:.2f} {account['currency']}."
+                          + (f"Остаток по сценарию {direction} базового на {Decimal(abs(change)).scaleb(-2):.2f} {account['currency']}."
                              if change else "Остатки базового прогноза и сценария совпадают."))
         audit.facts.update(account=session["account"], currency=account["currency"],
                            balance_minor=account["balance_minor"])
@@ -808,10 +808,11 @@ def chat(body: ChatRequest, request: Request, response: Response):
         if (supplier_pending or body.awaiting_supplier) and not command.explicit:
             intent = Intent.OTHER
         forecast_followup = previous == Intent.FORECAST and forecast_period_reply(body.message)
-        earlier = bool(EARLIER.fullmatch(text.strip(" .?!")) and s["query"] and s["last_document_id"])
+        earlier = bool(EARLIER.fullmatch(text.strip(" .?!")) and s["query"] and s["last_document_id"]
+                       and previous in ("", "search", "repeat"))
         contextual = (earlier or forecast_followup or command.reference or
                       not command.explicit and (supplier_pending or previous == Intent.NEW or
-                                                bool(s["query"] and command.query.filters())))
+                                                bool(not previous and s["query"] and command.query.filters())))
         analysis_intent = business.intent(text, previous)
         scenario = analysis_intent or intent
         if forecast_followup:
@@ -888,7 +889,8 @@ def handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pen
             with db:
                 invalidate(db, s, audit, "changed_intent")
         return {"message": command.clarification, "awaiting_supplier": supplier_pending}
-    if EARLIER.fullmatch(text.strip(" .?!")) and s["query"] and s["last_document_id"] and not s["version"]:
+    if (previous in ("", "search", "repeat") and EARLIER.fullmatch(text.strip(" .?!"))
+            and s["query"] and s["last_document_id"] and not s["version"]):
         previous_query = PaymentQuery(**json.loads(s["query"]))
         if previous_query.supplier:
             return resolve_query(db, s, bank, Intent.SEARCH,
@@ -917,7 +919,7 @@ def handle_turn(db, s, bank, body, command, intent, text, previous, supplier_pen
     if previous.startswith("account:"):
         audit.settle("needs_clarification", "account_choice")
         return {"message": "Для нового превью выберите «Использовать выбранный счёт» или задайте другой запрос."}
-    if s["query"] and not s["version"] and not command.explicit and query.filters():
+    if not previous and s["query"] and not s["version"] and not command.explicit and query.filters():
         return resolve_query(db, s, bank, Intent.SEARCH, PaymentQuery(**json.loads(s["query"])).merge(query))
     with db:
         invalidate(db, s, audit, "changed_intent")

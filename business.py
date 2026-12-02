@@ -6,14 +6,17 @@ from datetime import date, timedelta
 import re
 
 from forecast import MAX_HORIZON, analyze, history
-from model.requests import (AMOUNT_WORDS, DAY, RELATIVE_DAYS, THOUSANDS, extract_money,
+from model.business_intent import NEGATION, OFF_TOPIC, interpret
+from model.requests import (AMOUNT_WORDS, DAY, NAMED_DATE, RELATIVE_DAYS, THOUSANDS, WEEKDAY, extract_money,
                             extract_period, forecast_horizon, normalize, word_value)
 
 SPELLED_MONEY = re.compile(r"\b(?:минус\s+)?(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS))
                            + r")(?:\s+(?:" + "|".join(sorted(AMOUNT_WORDS.keys() | THOUSANDS)) + r"))*\b")
 
 
-def intent(text, previous):
+def intent(text, previous, *, learned=True):
+    if learned and (NEGATION.search(text) or OFF_TOPIC.search(text)):
+        return None
     if previous == "autopilot" and re.search(r"\bподготов\w*\b.{0,30}\bближайш\w*", text):
         return "autopilot_prepare"
     if re.search(r"\b(?:пульс|финансовое состояние)\b|\bкак\b.{0,30}\bдела\b.{0,30}\bбизнес", text):
@@ -27,7 +30,7 @@ def intent(text, previous):
         return "what_if"
     if previous == "what_if" and re.match(r"^(?:нет[, ]+|давай |добав|убер|удал|замен|перенес)", text):
         return "what_if"
-    return None
+    return interpret(text) if learned else None
 
 
 def flows(rows, start, end):
@@ -148,7 +151,8 @@ def scenario_event(message, account, existing):
         return events[:-1]
     replacing = events and not re.match(r"^добав", text)
     prior = events[-1] if replacing else None
-    timing = RELATIVE_DAYS.search(text) or re.search(rf"\b(?:{DAY}|завтра|послезавтра)\b", text)
+    timing = (RELATIVE_DAYS.search(text) or NAMED_DATE.search(text) or WEEKDAY.search(text)
+              or re.search(rf"\b(?:{DAY}|сегодня|завтра|послезавтра)\b", text))
     money_text = text if not timing else text[:timing.start()] + " " + text[timing.end():]
     amount, currency, _ = extract_money(money_text, payment_slots=True)
     if not amount and (match := SPELLED_MONEY.search(money_text)):
@@ -163,12 +167,12 @@ def scenario_event(message, account, existing):
             raise ValueError("Укажите сумму гипотетического поступления или расхода.")
         amount = prior["amount_minor"]
     if timing:
-        day = forecast_horizon(timing[0], today)
+        day = today if timing[0] == "сегодня" else forecast_horizon(timing[0], today)
     elif prior:
         day = date.fromisoformat(prior["date"])
     else:
         raise ValueError("Укажите дату гипотетического события, например «завтра».")
-    if not 1 <= (day - today).days <= MAX_HORIZON:
+    if not 0 <= (day - today).days <= MAX_HORIZON:
         raise ValueError("Выберите дату в будущем в пределах года.")
     direction = ("in" if re.search(r"\b(?:поступ|пополн|получ)\w*", text)
                  else prior["direction"] if prior and not re.search(r"\b(?:куп|расход|потра)\w*", text)
@@ -181,7 +185,7 @@ def scenario_event(message, account, existing):
 
 def what_if(rows, account, beginning, events):
     today = date.fromisoformat(account["as_of"])
-    if any(not 1 <= (date.fromisoformat(event["date"]) - today).days <= MAX_HORIZON for event in events):
+    if any(not 0 <= (date.fromisoformat(event["date"]) - today).days <= MAX_HORIZON for event in events):
         raise ValueError("Дата сценария устарела. Начните новый сценарий с будущими датами.")
     end = max([today + timedelta(days=30), *(date.fromisoformat(event["date"]) for event in events)])
     forecast = analyze(rows, account, beginning, end)

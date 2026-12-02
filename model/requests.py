@@ -130,9 +130,19 @@ AMOUNT_WORDS = {
     "восемьсот": 800, "девятьсот": 900, "полторы": Decimal("1.5"),
 }
 WEEKDAYS = ("понедельник", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресень")
-WEEKDAY = re.compile(r"\b(?:до|к)\s+(" + "|".join(base + r"\w*" for base in WEEKDAYS) + r")\b")
+WEEKDAY = re.compile(r"\b(?:до|к|в)\s+(" + "|".join(base + r"\w*" for base in WEEKDAYS) + r")\b")
 COUNT_WORDS = {word: value for word, value in AMOUNT_WORDS.items() if type(value) is int and value <= 20}
 COUNT_WORDS.update({"пару": 2, "трое": 3, "четверо": 4})
+ORDINAL_DAYS = dict(zip(
+    ("первого второго третьего четвертого пятого шестого седьмого восьмого девятого "
+     "десятого одиннадцатого двенадцатого тринадцатого четырнадцатого пятнадцатого "
+     "шестнадцатого семнадцатого восемнадцатого девятнадцатого двадцатого").split(), range(1, 21)))
+ORDINAL_DAY = r"(?:двадцать\s+(?:" + "|".join(list(ORDINAL_DAYS)[:9]) + r")|тридцать\s+первого|тридцатого|" + "|".join(ORDINAL_DAYS) + r")"
+WORDS_DATE = re.compile(rf"\b({ORDINAL_DAY})(?:\s+({MONTH})(?:\s+(\d{{4}}))?)?\b")
+NAMED_DATE = re.compile(rf"\b(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b")
+MONTH_END = re.compile(rf"\b(?:[вк]\s+конце|(?:до|к)\s+конц[ау])\s+({MONTH})\b")
+PARTIAL_DATE = re.compile(r"\b(?:до|к|на)\s+(\d{1,2})\.(\d{1,2})(?![.\d])")
+
 RELATIVE_DAYS = re.compile(
     r"\b(?:через|на)\s+(?:(\d{1,4}|" + "|".join(COUNT_WORDS) + r")\s+)?"
     r"(день|дня|дней|сут(?:ки|ок)|недел\w*|месяц\w*)\b"
@@ -193,16 +203,37 @@ def extract_money(text, payment_slots):
 def forecast_period_reply(message):
     text = normalize(message).strip(" .?!")
     text = re.sub(r"^(?:(?:а|тогда)\s+)?(?:если\s+(?:(?:посмотреть|посчитать|взять)\s+)?)?", "", text)
-    return bool(FORECAST_PERIOD.fullmatch(text) or RELATIVE_DAYS.fullmatch(text) or WEEKDAY.fullmatch(text))
+    date_phrase = re.sub(r"^(?:до|к|на)\s+", "", text).removesuffix(" числа")
+    return bool(FORECAST_PERIOD.fullmatch(text) or RELATIVE_DAYS.fullmatch(text) or WEEKDAY.fullmatch(text)
+                or PARTIAL_DATE.fullmatch(text) or WORDS_DATE.fullmatch(date_phrase)
+                or MONTH_END.fullmatch(text)
+                or re.fullmatch(r"(?:до|к)\s+конц[ау]\s+квартала|через полторы недели", text))
 
 
 def forecast_horizon(message, today):
     text = normalize(message)
     if match := re.search(rf"\b({DAY})\b", text):
         return date_value(match[1])
-    if match := re.search(rf"\b(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b", text):
-        deadline = date(int(match[3] or today.year), month_number(match[2]), int(match[1]))
-        return deadline.replace(year=today.year + 1) if not match[3] and deadline < today else deadline
+    if match := NAMED_DATE.search(text):
+        return future_day(today, int(match[1]), month_number(match[2]), match[3])
+    if match := PARTIAL_DATE.search(text):
+        return future_day(today, int(match[1]), int(match[2]))
+    if (match := WORDS_DATE.search(text)) and (match[2] or
+            re.search(r"(?:до|к|на)\s*$", text[:match.start()]) or text[match.end():].startswith(" числа")):
+        words = match[1].split()
+        day = ORDINAL_DAYS.get(words[-1], 30)
+        if len(words) == 2:
+            day += {"двадцать": 20, "тридцать": 30}[words[0]]
+        return future_day(today, day, month_number(match[2]) if match[2] else None, match[3])
+    if match := MONTH_END.search(text):
+        month = month_number(match[1])
+        year = today.year + (month < today.month)
+        return shift_month(date(year, month, 1), 1) - timedelta(days=1)
+    if re.search(r"\b(?:до|к)\s+конц[ау]\s+квартала\b", text):
+        start = today.replace(month=((today.month - 1) // 3) * 3 + 1, day=1)
+        return shift_month(start, 3) - timedelta(days=1)
+    if re.search(r"\bчерез полторы недели\b", text):
+        return today + timedelta(days=11)
     if match := WEEKDAY.search(text):
         weekday = next(index for index, stem in enumerate(WEEKDAYS) if match[1].startswith(stem))
         return today + timedelta(days=(weekday - today.weekday()) % 7 or 7)
@@ -230,6 +261,23 @@ def forecast_horizon(message, today):
                  r"до|через|сегодня|вчера)\b", text):
         raise ValueError("missing or unsupported horizon")
     return shift_month(today.replace(day=1), 1) - timedelta(days=1)
+
+
+def future_day(today, day, month=None, year=None):
+    if year:
+        return date(int(year), month, day)
+    if not 1 <= day <= 31 or month is not None and not 1 <= month <= 12:
+        raise ValueError("Некорректная дата.")
+    first = today.replace(day=1) if month is None else date(today.year, month, 1)
+    for offset in range(5 if month is None else 9):
+        candidate = shift_month(first, offset if month is None else offset * 12)
+        try:
+            candidate = candidate.replace(day=day)
+        except ValueError:
+            continue
+        if candidate >= today:
+            return candidate
+    raise ValueError("Дата не существует.")
 
 
 def lexical_cue(word):
