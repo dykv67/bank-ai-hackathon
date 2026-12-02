@@ -90,9 +90,9 @@ SECURITY_HEADERS = (
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"no-referrer"),
     (b"x-frame-options", b"DENY"),
-    (b"permissions-policy", b"camera=(), microphone=(self), geolocation=()"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
     (b"content-security-policy", b"default-src 'self'; connect-src 'self'; object-src 'none'; "
-     b"base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+     b"base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; child-src 'none'; form-action 'self'"),
 )
 
 
